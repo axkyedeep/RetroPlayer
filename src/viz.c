@@ -1,8 +1,9 @@
 #include <math.h>
 #include <string.h>
 #include "viz.h"
+#include "cover.h"
 
-#define SETTINGS_MAGIC 0x52504C32
+#define SETTINGS_MAGIC 0x52504C33
 
 const Theme viz_themes[NUM_THEMES] = {
     { "AMBER CRT",   RGB(18,8,0),   RGB(170,70,0),   RGB(255,176,0),  RGB(255,236,150), RGB(255,190,40),  RGB(120,64,10) },
@@ -22,7 +23,7 @@ void settings_defaults(Settings *s)
     s->anim = 0; s->theme = 0; s->sens = 5; s->speed = 5;
     s->bars32 = 1; s->scanlines = 1; s->autocycle = 0;
     s->shuffle = 0; s->repeat = 1; s->cpu333 = 1; s->keepawake = 1;
-    s->volume = 70;
+    s->volume = 100; s->cover = 1;
 }
 
 static int clampi(int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi : v); }
@@ -38,6 +39,7 @@ void settings_clamp(Settings *s)
     s->shuffle = !!s->shuffle; s->repeat = clampi(s->repeat, 0, 2);
     s->cpu333 = !!s->cpu333; s->keepawake = !!s->keepawake;
     s->volume = clampi(s->volume, 0, 100);
+    s->cover = clampi(s->cover, 0, 2);
 }
 
 /* ---------------- analysis ---------------- */
@@ -187,11 +189,12 @@ static void anim_spectrum(const Theme *t, const Settings *s)
 {
     const int nseg = 22, base = 206;
     int nb = s->bars32 ? 32 : 16;
-    int slot = 448 / nb, bw = slot - (nb == 32 ? 3 : 5);
+    int x0 = s->cover ? 168 : 16, total = s->cover ? 296 : 448;
+    int slot = total / nb, bw = slot - (nb == 32 ? 3 : 5);
     gfx_clear(t->bg);
-    gfx_hline(12, 468, base + 1, t->dim);
+    gfx_hline(x0 - 4, 468, base + 1, t->dim);
     for (int i = 0; i < nb; i++) {
-        int x = 16 + i * slot;
+        int x = x0 + i * slot;
         int lit = (int)(viz.bands[i] * nseg + 0.5f);
         for (int k = 0; k < lit; k++) {
             uint32_t c = grad(t, (float)k / (nseg - 1));
@@ -260,6 +263,14 @@ static uint8_t sin_t[256];
 static uint32_t pal[256];
 static int pal_theme = -1;
 
+/* bg -> c1 -> c2 -> c3 ramp, u = 0..255 */
+static uint32_t ramp(const Theme *t, int u)
+{
+    if (u < 85)  return gfx_mix(t->bg, t->c1, u * 3);
+    if (u < 170) return gfx_mix(t->c1, t->c2, (u - 85) * 3);
+    return gfx_mix(t->c2, t->c3, (u - 170) * 3);
+}
+
 static void plasma_prepare(const Theme *t, int theme)
 {
     if (sin_t[64] == 0)
@@ -267,9 +278,7 @@ static void plasma_prepare(const Theme *t, int theme)
     if (pal_theme == theme) return;
     for (int i = 0; i < 256; i++) {
         int u = i < 128 ? i * 2 : (255 - i) * 2;          /* triangle 0..255 */
-        if (u < 85)       pal[i] = gfx_mix(t->bg, t->c1, u * 3);
-        else if (u < 170) pal[i] = gfx_mix(t->c1, t->c2, (u - 85) * 3);
-        else              pal[i] = gfx_mix(t->c2, t->c3, (u - 170) * 3);
+        pal[i] = ramp(t, u);
     }
     pal_theme = theme;
 }
@@ -331,6 +340,45 @@ static void anim_synthwave(const Theme *t, const Settings *s)
         gfx_line(240 + j * 5, hz + 1, 240 + j * 62, SCR_H - 1, gfx_mix(gfx_mix(t->bg, t->c1, 200), t->c3, bflash));
 }
 
+
+/* ---------------- album cover tile ---------------- */
+
+static uint32_t cover_pal[256];
+static int cover_pal_theme = -1;
+
+static void draw_vinyl(const Theme *t, int cx, int cy)
+{
+    uint32_t a = gfx_mix(t->bg, t->c1, 40), b = gfx_mix(t->bg, t->c1, 85);
+    gfx_disc(cx, cy, 62, a);
+    for (int r = 58; r > 24; r -= 6) { gfx_disc(cx, cy, r, b); gfx_disc(cx, cy, r - 3, a); }
+    float an = tm * 0.35f;
+    gfx_line(cx + (int)(cosf(an) * 26), cy + (int)(sinf(an) * 26), cx + (int)(cosf(an) * 58), cy + (int)(sinf(an) * 58), gfx_mix(t->c2, t->c3, 128));
+    gfx_disc(cx, cy, 22, t->c2);
+    gfx_disc(cx, cy, 15, gfx_mix(t->c2, t->c3, 100));
+    gfx_disc(cx, cy, 4, t->bg);
+}
+
+static void draw_cover_tile(const Theme *t, const Settings *s)
+{
+    const int x = 16, size = 128;
+    int y = 44 - (int)(viz.beat * 4.0f);                      /* hops on the beat */
+    uint32_t fc = gfx_mix(t->c2, t->c3, (int)(viz.beat * 256.0f));
+    gfx_rect(x - 4, y - 4, size + 8, size + 8, fc);
+    gfx_rect(x - 2, y - 2, size + 4, size + 4, t->bg);
+    if (!cover_ok) { draw_vinyl(t, x + size / 2, y + size / 2); return; }
+    if (s->cover == 2 && cover_pal_theme != s->theme) {
+        for (int i = 0; i < 256; i++) cover_pal[i] = ramp(t, i);
+        cover_pal_theme = s->theme;
+    }
+    for (int cy = 0; cy < COVER_H; cy++) {
+        uint32_t *d0 = gfx_fb + (y + cy * 2) * BUF_STRIDE + x, *d1 = d0 + BUF_STRIDE;
+        for (int cx = 0; cx < COVER_W; cx++) {
+            uint32_t c = s->cover == 2 ? cover_pal[cover_lum[cy * COVER_W + cx]] : cover_px[cy * COVER_W + cx];
+            d0[cx * 2] = d0[cx * 2 + 1] = d1[cx * 2] = d1[cx * 2 + 1] = c;
+        }
+    }
+}
+
 void viz_draw(const Settings *s)
 {
     static int last_anim = -1, last_theme = -1;
@@ -352,4 +400,5 @@ void viz_draw(const Settings *s)
     }
     gfx_fb = real;
     memcpy(real, canvas, sizeof canvas);
+    if (s->cover) draw_cover_tile(t, s);
 }

@@ -36,7 +36,7 @@ Where it looks for music, in order: `ms0:/MUSIC`, `ms0:/PSP/MUSIC`, the whole ca
 | X | Play / pause |
 | L / R | Previous / next track (L restarts the track if it has played more than 3 s) |
 | Left / Right | Seek back / forward 10 s (hold to repeat) |
-| Up / Down | Volume |
+| Up / Down | (unused) Volume is changed with the PSP's own volume keys |
 | Square | Next animation |
 | Triangle | Next colour theme |
 | Circle | Hide / show the text overlay |
@@ -51,6 +51,7 @@ Select opens the settings; changes show live behind the menu and are saved to `s
 
 - **Animation:** Spectrum, Scope, Starfield, Plasma, Synthwave
 - **Colour theme:** Amber CRT, Green Phosphor, Synthwave, Ice, Game Boy
+- **Cover art:** Off, Colour (the real picture) or Themed (the picture recoloured in the theme's colours). The cover sits in a framed tile that hops on the beat; songs without a usable cover show a spinning vinyl record
 - **Sensitivity** and **Speed** of the animations
 - **Bars:** 16 or 32 (Spectrum and Synthwave)
 - **Scanlines:** CRT line effect on or off
@@ -65,10 +66,12 @@ Select opens the settings; changes show live behind the menu and are saved to `s
   `ffmpeg -i song.flac -codec:a libmp3lame -q:a 2 song.mp3`
 - The total time shown is estimated from the bit rate, so it can be off for variable-bit-rate files (marked with `~`).
 - Titles and artists come from ID3v2.3 / v2.4 tags; text outside plain ASCII shows as `?`. Without a tag the file name and folder name are used.
+- Cover art is read from the MP3's ID3v2 tag. Normal (baseline) JPEG covers work; progressive JPEG and PNG covers are not supported and show the vinyl record instead.
+- Volume is not controlled in the app: use the PSP's own volume keys.
 - Seeking and mono MP3 files are the parts most likely to need adjusting after a real-hardware test.
 
 ## If it doesn't work
 
 - **"NO MUSIC"** screen: check the files are `.mp3` and in `MUSIC` on the M2 card, and that you started the app from the M2 card. Press X to rescan.
 - **"DECODER ERROR"** screen: the MP3 modules did not load. Note the error code shown and report it.
-- **A file shows "CANNOT PLAY THIS FILE":** it is probably not a standard MP3 inside; re-encode it with the ffmpeg command above.
+- **"PLAY ERROR n: code" message:** playback stopped for that file and the app does not skip ahead, so you can see what happened. Please send me the two numbers. `n` is the step that failed: 1 open file, 2 get a decoder, 3 read data, 4 start decoder, 5 bad file info, 6 get the audio channel, 7 decode error.

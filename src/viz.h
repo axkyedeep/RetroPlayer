@@ -27,7 +27,8 @@ typedef struct {
     int repeat;      /* 0 off, 1 all, 2 one */
     int cpu333;      /* 1 = 333 MHz, 0 = 222 MHz */
     int keepawake;
-    int volume;      /* 0..100 */
+    int volume;      /* unused: volume is set with the PSP's own keys */
+    int cover;       /* 0 off, 1 colour, 2 themed (palette-mapped) */
 } Settings;
 
 typedef struct {

@@ -5,7 +5,8 @@
 #include "viz.h"
 
 #define UI_LIST_ROWS 22
-#define UI_SETTING_COUNT 11
+#define UI_SETTING_COUNT 12
+#define UI_SETTING_CPU 10          /* index of the CPU speed item */
 
 typedef struct {
     const char *title;

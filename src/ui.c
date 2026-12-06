@@ -79,16 +79,13 @@ void ui_draw_player(const UiInfo *u, const Settings *s)
         else for (int i = 0; i < 4; i++) gfx_rect(sx + i * 2, 257 + i, 2, 7 - 2 * i, t->c3);
         gfx_text(sx + 14, 257, st, t->text, 1);
 
-        gfx_text(262, 257, "VOL", t->dim, 1);
-        for (int i = 0; i < 10; i++)
-            gfx_rect(286 + i * 7, 257, 5, 7, i * 10 < s->volume ? gfx_mix(t->c1, t->c3, i * 28) : gfx_mix(t->bg, t->dim, 120));
-        if (s->shuffle) gfx_text(366, 257, "SHF", t->text, 1);
+        if (s->shuffle) gfx_text(270, 257, "SHF", t->text, 1);
         const char *rp = s->repeat == 2 ? "REP1" : (s->repeat == 1 ? "REP" : "");
-        gfx_text(396, 257, rp, t->text, 1);
+        gfx_text(306, 257, rp, t->text, 1);
         gfx_text(SCR_W - 10 - 6 * 3, 257, s->scanlines ? "CRT" : "", t->dim, 1);
 
         if (u->show_help && !u->toast) {
-            const char *h1 = "X PLAY/PAUSE  L/R TRACK  LEFT/RIGHT SEEK  UP/DOWN VOLUME";
+            const char *h1 = "X PLAY/PAUSE  L/R TRACK  LEFT/RIGHT SEEK  VOLUME: PSP KEYS";
             const char *h2 = "SQ ANIMATION  TRI THEME  SEL SETTINGS  START LIST  O HIDE HUD";
             panel(t, 0, 180, SCR_W, 26, 200);
             gfx_text((SCR_W - gfx_text_w(h1, 1)) / 2, 183, h1, t->dim, 1);
@@ -125,7 +122,7 @@ void ui_draw_list(const Settings *s, int count, int sel, int top, int playing,
 }
 
 static const char *const setting_labels[UI_SETTING_COUNT] = {
-    "ANIMATION", "COLOUR THEME", "SENSITIVITY", "SPEED", "BARS", "SCANLINES",
+    "ANIMATION", "COLOUR THEME", "COVER ART", "SENSITIVITY", "SPEED", "BARS", "SCANLINES",
     "AUTO-CYCLE", "SHUFFLE", "REPEAT", "CPU SPEED", "KEEP AWAKE"
 };
 
@@ -134,17 +131,18 @@ static void setting_value(const Settings *s, int i, char *out, int n)
     switch (i) {
     case 0: snprintf(out, n, "%s", viz_anim_names[s->anim]); break;
     case 1: snprintf(out, n, "%s", viz_themes[s->theme].name); break;
-    case 2: case 3: {
-        int v = i == 2 ? s->sens : s->speed, max = i == 2 ? 10 : 9, k;
+    case 2: snprintf(out, n, "%s", s->cover == 2 ? "THEMED" : (s->cover ? "COLOUR" : "OFF")); break;
+    case 3: case 4: {
+        int v = i == 3 ? s->sens : s->speed, max = i == 3 ? 10 : 9, k;
         for (k = 0; k < max; k++) out[k] = k < v ? '#' : '.';
         out[k] = 0;
         break; }
-    case 4: snprintf(out, n, "%d", s->bars32 ? 32 : 16); break;
-    case 5: snprintf(out, n, "%s", s->scanlines ? "ON" : "OFF"); break;
-    case 6: snprintf(out, n, "%s", s->autocycle ? "ON" : "OFF"); break;
-    case 7: snprintf(out, n, "%s", s->shuffle ? "ON" : "OFF"); break;
-    case 8: snprintf(out, n, "%s", s->repeat == 2 ? "ONE" : (s->repeat ? "ALL" : "OFF")); break;
-    case 9: snprintf(out, n, "%d MHZ", s->cpu333 ? 333 : 222); break;
+    case 5: snprintf(out, n, "%d", s->bars32 ? 32 : 16); break;
+    case 6: snprintf(out, n, "%s", s->scanlines ? "ON" : "OFF"); break;
+    case 7: snprintf(out, n, "%s", s->autocycle ? "ON" : "OFF"); break;
+    case 8: snprintf(out, n, "%s", s->shuffle ? "ON" : "OFF"); break;
+    case 9: snprintf(out, n, "%s", s->repeat == 2 ? "ONE" : (s->repeat ? "ALL" : "OFF")); break;
+    case 10: snprintf(out, n, "%d MHZ", s->cpu333 ? 333 : 222); break;
     default: snprintf(out, n, "%s", s->keepawake ? "ON" : "OFF"); break;
     }
 }
@@ -155,14 +153,15 @@ int ui_settings_change(Settings *s, int item, int dir)
     switch (item) {
     case 0: s->anim = (s->anim + dir + NUM_ANIMS) % NUM_ANIMS; break;
     case 1: s->theme = (s->theme + dir + NUM_THEMES) % NUM_THEMES; break;
-    case 2: s->sens += dir; break;
-    case 3: s->speed += dir; break;
-    case 4: s->bars32 = !s->bars32; break;
-    case 5: s->scanlines = !s->scanlines; break;
-    case 6: s->autocycle = !s->autocycle; break;
-    case 7: s->shuffle = !s->shuffle; break;
-    case 8: s->repeat = (s->repeat + dir + 3) % 3; break;
-    case 9: s->cpu333 = !s->cpu333; break;
+    case 2: s->cover = (s->cover + dir + 3) % 3; break;
+    case 3: s->sens += dir; break;
+    case 4: s->speed += dir; break;
+    case 5: s->bars32 = !s->bars32; break;
+    case 6: s->scanlines = !s->scanlines; break;
+    case 7: s->autocycle = !s->autocycle; break;
+    case 8: s->shuffle = !s->shuffle; break;
+    case 9: s->repeat = (s->repeat + dir + 3) % 3; break;
+    case 10: s->cpu333 = !s->cpu333; break;
     default: s->keepawake = !s->keepawake; break;
     }
     settings_clamp(s);
@@ -173,13 +172,13 @@ void ui_draw_settings(const Settings *s, int sel)
 {
     const Theme *t = &viz_themes[s->theme];
     char val[40], line[64];
-    panel(t, 0, 0, SCR_W, SCR_H, 165);
+    panel(t, 0, 0, SCR_W, SCR_H, 195);
     gfx_rect(0, 0, SCR_W, 22, t->bg);
     gfx_text(10, 4, "SETTINGS", t->c3, 2);
     gfx_hline(0, SCR_W - 1, 22, t->c2);
     for (int i = 0; i < UI_SETTING_COUNT; i++) {
-        int y = 32 + i * 19;
-        if (i == sel) gfx_rect(6, y - 3, SCR_W - 12, 18, t->bg);
+        int y = 29 + i * 18;
+        if (i == sel) gfx_rect(6, y - 2, SCR_W - 12, 18, t->bg);
         gfx_text(14, y, setting_labels[i], i == sel ? t->c3 : t->c2, 2);
         setting_value(s, i, val, sizeof val);
         snprintf(line, sizeof line, i == sel ? "< %s >" : "  %s  ", val);
