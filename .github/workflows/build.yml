@@ -1,0 +1,24 @@
+name: Build Retro Player
+
+on:
+  workflow_dispatch:
+  push:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Compile with the official pspdev image
+        run: docker run --rm -v "$PWD:/source" -w /source pspdev/pspdev:latest make
+
+      - name: Collect the install folder
+        run: |
+          mkdir -p dist/RetroPlayer
+          cp EBOOT.PBP dist/RetroPlayer/EBOOT.PBP
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: RetroPlayer
+          path: dist
