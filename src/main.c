@@ -255,7 +255,7 @@ static void read_meta(const char *path, Meta *m)
 static int fill_stream(int fd, int h)
 {
     unsigned char *dst;
-    int towrite, srcpos;
+    SceInt32 towrite, srcpos;
     int r = sceMp3GetInfoToAddStreamData(h, &dst, &towrite, &srcpos);
     if (r < 0) return r;
     if (towrite <= 0) return 0;
