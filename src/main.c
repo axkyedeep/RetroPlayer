@@ -1,0 +1,681 @@
+/* Retro Player - MP3 player with a retro visualiser for PSP (tested design target: PSP Go + custom firmware).
+ * MP3 is decoded by the PSP's own hardware decoder (sceMp3). */
+#include <pspkernel.h>
+#include <pspctrl.h>
+#include <pspdisplay.h>
+#include <pspge.h>
+#include <pspaudio.h>
+#include <pspmp3.h>
+#include <psputility.h>
+#include <psppower.h>
+#include <pspiofilemgr.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+
+#include "gfx.h"
+#include "viz.h"
+#include "ui.h"
+
+PSP_MODULE_INFO("RetroPlayer", PSP_MODULE_USER, 1, 0);
+PSP_MAIN_THREAD_ATTR(PSP_THREAD_ATTR_USER);
+
+#define MAX_TRACKS   2500
+#define PATH_LEN     200
+#define MP3_BUF      (16 * 1024)
+#define PCM_BUF      (16 * 1024)
+#define RING_N       4096
+
+/* ---------------- globals ---------------- */
+
+static volatile int g_running = 1;
+static Settings g_set;
+static char g_dir[256];                       /* folder of EBOOT.PBP, for settings.cfg */
+
+static char g_paths[MAX_TRACKS][PATH_LEN];
+static int  g_ntracks;
+static char g_source[48];
+static int  g_cur = -1;
+
+typedef struct { char title[96]; char artist[96]; int audio_start; } Meta;
+static Meta g_meta;
+
+typedef struct {
+    volatile int stop, paused, seek_s, done, result;   /* result: 1 end of file, 2 error */
+    volatile int pos_ms, total_ms, vol;
+    SceUID thid;
+    int start;
+    char path[PATH_LEN];
+} Player;
+static Player g_pl = { .thid = -1 };
+
+static unsigned char g_mp3buf[MP3_BUF + 2048] __attribute__((aligned(64)));
+static short g_pcm[PCM_BUF / 2] __attribute__((aligned(64)));
+static short g_out[4608] __attribute__((aligned(64)));
+static short g_ring[RING_N];
+static volatile int g_ring_pos;
+
+static uint32_t g_fb[BUF_STRIDE * SCR_H] __attribute__((aligned(64)));
+static void *g_disp[2];
+static int g_back;
+
+/* ---------------- exit callback ---------------- */
+
+static int exit_callback(int a1, int a2, void *c) { (void)a1; (void)a2; (void)c; g_running = 0; return 0; }
+
+static int callback_thread(SceSize args, void *argp)
+{
+    (void)args; (void)argp;
+    int cb = sceKernelCreateCallback("exit_cb", exit_callback, NULL);
+    sceKernelRegisterExitCallback(cb);
+    sceKernelSleepThreadCB();
+    return 0;
+}
+
+static void setup_callbacks(void)
+{
+    int t = sceKernelCreateThread("cb_thread", callback_thread, 0x11, 0xFA0, PSP_THREAD_ATTR_USER, NULL);
+    if (t >= 0) sceKernelStartThread(t, 0, NULL);
+}
+
+/* ---------------- settings file ---------------- */
+
+static void settings_load(void)
+{
+    char p[300];
+    Settings t;
+    settings_defaults(&g_set);
+    if (!g_dir[0]) return;
+    snprintf(p, sizeof p, "%ssettings.cfg", g_dir);
+    SceUID fd = sceIoOpen(p, PSP_O_RDONLY, 0777);
+    if (fd < 0) return;
+    if (sceIoRead(fd, &t, sizeof t) == (int)sizeof t && t.magic == g_set.magic) {
+        g_set = t;
+        settings_clamp(&g_set);
+    }
+    sceIoClose(fd);
+}
+
+static void settings_save(void)
+{
+    char p[300];
+    if (!g_dir[0]) return;
+    snprintf(p, sizeof p, "%ssettings.cfg", g_dir);
+    SceUID fd = sceIoOpen(p, PSP_O_WRONLY | PSP_O_CREAT | PSP_O_TRUNC, 0777);
+    if (fd < 0) return;
+    sceIoWrite(fd, &g_set, sizeof g_set);
+    sceIoClose(fd);
+}
+
+static void apply_settings(void)
+{
+    if (g_set.cpu333) scePowerSetClockFrequency(333, 333, 166);
+    else              scePowerSetClockFrequency(222, 222, 111);
+    g_pl.vol = g_set.volume;
+}
+
+/* ---------------- finding music ---------------- */
+
+static const char *const k_roots[] = {
+    "ms0:/MUSIC", "ms0:/PSP/MUSIC", "ms0:/", "ef0:/MUSIC", "ef0:/PSP/MUSIC", NULL
+};
+
+static int has_mp3_ext(const char *n)
+{
+    size_t l = strlen(n);
+    return l > 4 && strcasecmp(n + l - 4, ".mp3") == 0;
+}
+
+static int skip_root_dir(const char *n)
+{
+    static const char *const skip[] = { "PSP", "SEPLUGINS", "ISO", "VIDEO", "PHOTO", "GAME", "TM",
+                                        "System Volume Information", NULL };
+    for (int i = 0; skip[i]; i++) if (strcasecmp(n, skip[i]) == 0) return 1;
+    return 0;
+}
+
+static void scan_dir(const char *path, int depth, int is_root)
+{
+    SceIoDirent e;
+    if (g_ntracks >= MAX_TRACKS || depth > 6) return;
+    SceUID d = sceIoDopen(path);
+    if (d < 0) return;
+    size_t plen = strlen(path);
+    for (;;) {
+        memset(&e, 0, sizeof e);
+        if (sceIoDread(d, &e) <= 0) break;
+        if (e.d_name[0] == '.') continue;
+        char full[PATH_LEN + 64];
+        int n = snprintf(full, sizeof full, "%s%s%s", path, (plen && path[plen - 1] == '/') ? "" : "/", e.d_name);
+        if (n >= PATH_LEN) continue;
+        if (FIO_S_ISDIR(e.d_stat.st_mode)) {
+            if (is_root && skip_root_dir(e.d_name)) continue;
+            scan_dir(full, depth + 1, 0);
+        } else if (has_mp3_ext(e.d_name) && g_ntracks < MAX_TRACKS) {
+            strcpy(g_paths[g_ntracks++], full);
+        }
+    }
+    sceIoDclose(d);
+}
+
+static int path_cmp(const void *a, const void *b) { return strcasecmp((const char *)a, (const char *)b); }
+
+static void scan_music(void)
+{
+    g_ntracks = 0;
+    g_source[0] = 0;
+    for (int i = 0; k_roots[i]; i++) {
+        size_t l = strlen(k_roots[i]);
+        scan_dir(k_roots[i], 0, k_roots[i][l - 1] == '/');
+        if (g_ntracks > 0) { snprintf(g_source, sizeof g_source, "%s", k_roots[i]); break; }
+    }
+    if (g_ntracks > 1) qsort(g_paths, g_ntracks, PATH_LEN, path_cmp);
+}
+
+/* name shown in the list: path below the music root, without ".mp3" */
+static const char *track_name(int i)
+{
+    static char buf[PATH_LEN];
+    const char *p = g_paths[i] + strlen(g_source);
+    while (*p == '/') p++;
+    snprintf(buf, sizeof buf, "%s", p);
+    size_t l = strlen(buf);
+    if (l > 4) buf[l - 4] = 0;
+    return buf;
+}
+
+/* ---------------- ID3v2 title / artist ---------------- */
+
+static int syncsafe(const unsigned char *b) { return (b[0] << 21) | (b[1] << 14) | (b[2] << 7) | b[3]; }
+
+/* d[0] is the ID3 text-encoding byte. Output is plain ASCII ('?' for anything else). */
+static void text_to_ascii(char *out, int outsz, const unsigned char *d, int n)
+{
+    int enc = d[0], o = 0, i = 1, le = 0;
+    if (enc == 1 || enc == 2) {
+        if (enc == 1 && n >= 3 && d[1] == 0xFF && d[2] == 0xFE) { le = 1; i = 3; }
+        else if (enc == 1 && n >= 3 && d[1] == 0xFE && d[2] == 0xFF) { i = 3; }
+        for (; i + 1 < n && o < outsz - 1; i += 2) {
+            int lo = le ? d[i] : d[i + 1], hi = le ? d[i + 1] : d[i];
+            if (!lo && !hi) break;
+            out[o++] = (!hi && lo >= 32 && lo < 127) ? (char)lo : '?';
+        }
+    } else {
+        for (; i < n && o < outsz - 1; i++) {
+            unsigned c = d[i];
+            if (!c) break;
+            if (c >= 0xC0) out[o++] = '?';
+            else if (c >= 32 && c < 127) out[o++] = (char)c;
+        }
+    }
+    out[o] = 0;
+}
+
+static void read_meta(const char *path, Meta *m)
+{
+    unsigned char h[10];
+    m->title[0] = m->artist[0] = 0;
+    m->audio_start = 0;
+    SceUID fd = sceIoOpen(path, PSP_O_RDONLY, 0777);
+    if (fd < 0) return;
+    if (sceIoRead(fd, h, 10) == 10 && !memcmp(h, "ID3", 3) && (h[3] == 3 || h[3] == 4)) {
+        int ver = h[3], end = syncsafe(h + 6) + 10, pos = 10;
+        m->audio_start = end + ((h[5] & 0x10) ? 10 : 0);
+        if (h[5] & 0x40) {                                   /* extended header */
+            unsigned char eh[4];
+            if (sceIoRead(fd, eh, 4) == 4) {
+                int esz = ver == 4 ? syncsafe(eh) : ((eh[0] << 24) | (eh[1] << 16) | (eh[2] << 8) | eh[3]) + 4;
+                pos += esz;
+            }
+        }
+        while (pos + 10 <= end && (!m->title[0] || !m->artist[0])) {
+            unsigned char fh[10];
+            sceIoLseek32(fd, pos, PSP_SEEK_SET);
+            if (sceIoRead(fd, fh, 10) != 10 || fh[0] == 0) break;
+            int fsz = ver == 4 ? syncsafe(fh + 4) : ((fh[4] << 24) | (fh[5] << 16) | (fh[6] << 8) | fh[7]);
+            if (fsz <= 0 || pos + 10 + fsz > end) break;
+            int is_title = !memcmp(fh, "TIT2", 4);
+            if (is_title || !memcmp(fh, "TPE1", 4)) {
+                unsigned char d[256];
+                int n = fsz < 256 ? fsz : 256;
+                if (sceIoRead(fd, d, n) == n) text_to_ascii(is_title ? m->title : m->artist, 96, d, n);
+            }
+            pos += 10 + fsz;
+        }
+    } else if (h[0] == 'I' && h[1] == 'D' && h[2] == '3') {
+        /* ID3v2.2 or odd header: just skip it */
+        m->audio_start = syncsafe(h + 6) + 10;
+    }
+    sceIoClose(fd);
+}
+
+/* ---------------- decoder + audio thread ---------------- */
+
+static int fill_stream(int fd, int h)
+{
+    unsigned char *dst;
+    int towrite, srcpos;
+    int r = sceMp3GetInfoToAddStreamData(h, &dst, &towrite, &srcpos);
+    if (r < 0) return r;
+    if (towrite <= 0) return 0;
+    if (sceIoLseek32(fd, srcpos, PSP_SEEK_SET) < 0) return -1;
+    int n = sceIoRead(fd, dst, towrite);
+    if (n <= 0) return n;                                    /* 0 = end of file */
+    return sceMp3NotifyAddStreamData(h, n) < 0 ? -1 : n;
+}
+
+static int audio_thread(SceSize args, void *argp)
+{
+    SceMp3InitArg arg;
+    int fd, h = -1, src_open = 0, result = 2;
+    int end, rate = 44100, ch = 2, spf = 1152, kbps;
+    long long pos = 0;
+    (void)args; (void)argp;
+
+    fd = sceIoOpen(g_pl.path, PSP_O_RDONLY, 0777);
+    if (fd < 0) goto out;
+    end = sceIoLseek32(fd, 0, PSP_SEEK_END);
+    if (end > g_pl.start + 128) {                            /* ignore an ID3v1 tag at the end */
+        unsigned char tag[3];
+        sceIoLseek32(fd, end - 128, PSP_SEEK_SET);
+        if (sceIoRead(fd, tag, 3) == 3 && !memcmp(tag, "TAG", 3)) end -= 128;
+    }
+
+    memset(&arg, 0, sizeof arg);
+    arg.mp3StreamStart = g_pl.start;
+    arg.mp3StreamEnd = end;
+    arg.mp3Buf = g_mp3buf;
+    arg.mp3BufSize = MP3_BUF;
+    arg.pcmBuf = (SceUChar8 *)g_pcm;
+    arg.pcmBufSize = sizeof g_pcm;
+    h = sceMp3ReserveMp3Handle(&arg);
+    if (h < 0) goto out;
+    if (fill_stream(fd, h) < 0) goto out;
+    if (sceMp3Init(h) < 0) goto out;
+
+    rate = sceMp3GetSamplingRate(h);
+    ch = sceMp3GetMp3ChannelNum(h);
+    spf = sceMp3GetMaxOutputSample(h);
+    kbps = sceMp3GetBitRate(h);
+    if (rate <= 0 || ch <= 0) goto out;
+    if (spf <= 0 || spf > 2304) spf = 1152;
+    g_pl.total_ms = kbps > 0 ? (int)((long long)(end - g_pl.start) * 8 / kbps) : 0;
+
+    if (sceAudioSRCChReserve(spf, rate, 2) < 0) goto out;
+    src_open = 1;
+
+    while (!g_pl.stop) {
+        if (g_pl.paused) { sceKernelDelayThread(20000); continue; }
+
+        int sk = g_pl.seek_s;
+        if (sk) {
+            g_pl.seek_s = 0;
+            long long tgt = pos + (long long)sk * rate;
+            if (tgt < 0) tgt = 0;
+            long long fr = tgt / spf;
+            if (sceMp3ResetPlayPositionByFrame(h, (SceUInt32)fr) >= 0) {
+                pos = fr * spf;
+                fill_stream(fd, h);
+            }
+        }
+        if (sceMp3CheckStreamDataNeeded(h) > 0) fill_stream(fd, h);
+
+        short *pcm = NULL;
+        int bytes = sceMp3Decode(h, &pcm);
+        if (bytes <= 0 || !pcm) {                            /* 0 = finished; < 0 = error */
+            result = (bytes < 0 && pos < 5LL * rate) ? 2 : 1;
+            break;
+        }
+
+        int n, stereo = (ch == 2) || (bytes > spf * 2);      /* mono files: handle either layout */
+        n = stereo ? bytes / 4 : bytes / 2;
+        if (n > spf) n = spf;
+        for (int i = 0; i < n; i++) {
+            short l = stereo ? pcm[2 * i] : pcm[i];
+            short r = stereo ? pcm[2 * i + 1] : pcm[i];
+            g_out[2 * i] = l;
+            g_out[2 * i + 1] = r;
+            g_ring[g_ring_pos & (RING_N - 1)] = (short)(((int)l + r) / 2);
+            g_ring_pos++;
+        }
+        for (int i = n; i < spf; i++) g_out[2 * i] = g_out[2 * i + 1] = 0;
+
+        int v = g_pl.vol;
+        sceAudioSRCOutputBlocking((v * v * PSP_AUDIO_VOLUME_MAX) / 10000, g_out);
+        pos += n;
+        g_pl.pos_ms = (int)(pos * 1000 / rate);
+    }
+    if (g_pl.stop) result = 0;
+
+out:
+    if (src_open) sceAudioSRCChRelease();
+    if (h >= 0) sceMp3ReleaseMp3Handle(h);
+    if (fd >= 0) sceIoClose(fd);
+    g_pl.result = result;
+    g_pl.done = 1;
+    return 0;
+}
+
+/* ---------------- player control ---------------- */
+
+static int g_hist[64], g_hist_n;
+
+static void player_stop(void)
+{
+    if (g_pl.thid < 0) return;
+    g_pl.stop = 1;
+    sceKernelWaitThreadEnd(g_pl.thid, NULL);
+    sceKernelDeleteThread(g_pl.thid);
+    g_pl.thid = -1;
+}
+
+static const char *base_name(const char *p)
+{
+    const char *s = strrchr(p, '/');
+    return s ? s + 1 : p;
+}
+
+static int player_start(int idx, int push_history)
+{
+    player_stop();
+    if (push_history && g_cur >= 0) {
+        if (g_hist_n == 64) { memmove(g_hist, g_hist + 1, 63 * sizeof(int)); g_hist_n = 63; }
+        g_hist[g_hist_n++] = g_cur;
+    }
+    g_cur = idx;
+    read_meta(g_paths[idx], &g_meta);
+    if (!g_meta.title[0]) {
+        snprintf(g_meta.title, sizeof g_meta.title, "%s", base_name(g_paths[idx]));
+        size_t l = strlen(g_meta.title);
+        if (l > 4) g_meta.title[l - 4] = 0;
+    }
+    if (!g_meta.artist[0]) {                                 /* fall back to the folder name */
+        char tmp[PATH_LEN];
+        snprintf(tmp, sizeof tmp, "%s", g_paths[idx]);
+        char *s = strrchr(tmp, '/');
+        if (s) { *s = 0; snprintf(g_meta.artist, sizeof g_meta.artist, "%s", base_name(tmp)); }
+    }
+    snprintf(g_pl.path, sizeof g_pl.path, "%s", g_paths[idx]);
+    g_pl.start = g_meta.audio_start;
+    g_pl.stop = 0; g_pl.paused = 0; g_pl.seek_s = 0; g_pl.done = 0; g_pl.result = 0;
+    g_pl.pos_ms = 0; g_pl.total_ms = 0; g_pl.vol = g_set.volume;
+    g_pl.thid = sceKernelCreateThread("mp3_decode", audio_thread, 0x12, 0x10000, PSP_THREAD_ATTR_USER, NULL);
+    if (g_pl.thid < 0) return -1;
+    sceKernelStartThread(g_pl.thid, 0, NULL);
+    return 0;
+}
+
+static int pick_next(int auto_advance)
+{
+    if (g_ntracks == 0) return -1;
+    if (auto_advance && g_set.repeat == 2 && g_cur >= 0) return g_cur;
+    if (g_set.shuffle) {
+        if (g_ntracks == 1) return 0;
+        int n;
+        do n = rand() % g_ntracks; while (n == g_cur);
+        return n;
+    }
+    int n = g_cur + 1;
+    if (n >= g_ntracks) { if (g_set.repeat == 0 && auto_advance) return -1; n = 0; }
+    return n;
+}
+
+static int pick_prev(void)
+{
+    if (g_ntracks == 0) return -1;
+    if (g_hist_n > 0) return g_hist[--g_hist_n];
+    if (g_set.shuffle) return rand() % g_ntracks;
+    return g_cur <= 0 ? g_ntracks - 1 : g_cur - 1;
+}
+
+/* ---------------- display ---------------- */
+
+static void display_init(void)
+{
+    unsigned char *vram = (unsigned char *)sceGeEdramGetAddr();
+    g_disp[0] = vram;
+    g_disp[1] = vram + BUF_STRIDE * SCR_H * 4;
+    sceDisplaySetMode(0, SCR_W, SCR_H);
+    sceDisplaySetFrameBuf((void *)((uintptr_t)g_disp[0] | 0x40000000), BUF_STRIDE, PSP_DISPLAY_PIXEL_FORMAT_8888, 1);
+    g_back = 1;
+}
+
+static void present(int vblanks)
+{
+    void *dst = (void *)((uintptr_t)g_disp[g_back] | 0x40000000);   /* uncached view of VRAM */
+    memcpy(dst, g_fb, sizeof g_fb);
+    sceDisplaySetFrameBuf(dst, BUF_STRIDE, PSP_DISPLAY_PIXEL_FORMAT_8888, 1);
+    g_back ^= 1;
+    for (int i = 0; i < vblanks; i++) sceDisplayWaitVblankStart();
+}
+
+/* ---------------- input ---------------- */
+
+static unsigned g_prev_btn;
+static int g_hold[4];
+static int g_hud = 1;
+static int g_battery = -1;
+static const unsigned k_dirs[4] = { PSP_CTRL_UP, PSP_CTRL_DOWN, PSP_CTRL_LEFT, PSP_CTRL_RIGHT };
+
+/* edge-triggered buttons, plus auto-repeat for the d-pad (returned in the same mask) */
+static unsigned read_input(void)
+{
+    SceCtrlData pad;
+    sceCtrlPeekBufferPositive(&pad, 1);
+    unsigned pressed = pad.Buttons & ~g_prev_btn;
+    g_prev_btn = pad.Buttons;
+    for (int i = 0; i < 4; i++) {
+        if (pad.Buttons & k_dirs[i]) {
+            g_hold[i]++;
+            if (g_hold[i] > 14 && (g_hold[i] - 14) % 3 == 0) pressed |= k_dirs[i];
+        } else {
+            g_hold[i] = 0;
+        }
+    }
+    return pressed;
+}
+
+/* ---------------- app ---------------- */
+
+enum { MODE_PLAYER, MODE_LIST, MODE_SETTINGS };
+
+static char g_toast[48];
+static int  g_toast_t;
+
+static void toast(const char *a, const char *b)
+{
+    snprintf(g_toast, sizeof g_toast, "%s%s%s", a, b ? " " : "", b ? b : "");
+    g_toast_t = 45;
+}
+
+static void draw_notice_frame(const char *heading, const char **lines, int n)
+{
+    gfx_clear(viz_themes[g_set.theme].bg);
+    ui_draw_notice(&g_set, heading, lines, n);
+    present(1);
+}
+
+static void rescan_with_notice(void)
+{
+    const char *l[] = { "READING THE M2 CARD" };
+    draw_notice_frame("SCANNING...", l, 1);
+    scan_music();
+    g_cur = -1;
+    g_hist_n = 0;
+}
+
+static void play_index(int idx, int push)
+{
+    if (idx < 0 || idx >= g_ntracks) return;
+    if (player_start(idx, push) < 0) toast("CANNOT START PLAYBACK", NULL);
+}
+
+int main(int argc, char **argv)
+{
+    int mode = MODE_PLAYER, frame = 0, sel = 0, top = 0, set_sel = 0, bad_streak = 0;
+    int autocycle_t = 0, load_err = 0;
+
+    setup_callbacks();
+    if (argc > 0 && argv && argv[0]) {
+        snprintf(g_dir, sizeof g_dir, "%s", argv[0]);
+        char *s = strrchr(g_dir, '/');
+        if (s) s[1] = 0; else g_dir[0] = 0;
+    }
+    settings_load();
+    apply_settings();
+    sceCtrlSetSamplingCycle(0);
+    sceCtrlSetSamplingMode(PSP_CTRL_MODE_DIGITAL);
+    gfx_init(g_fb);
+    viz_init();
+    display_init();
+
+    load_err = sceUtilityLoadModule(PSP_MODULE_AV_AVCODEC);
+    if (load_err >= 0) load_err = sceUtilityLoadModule(PSP_MODULE_AV_MP3);
+    if (load_err >= 0) load_err = sceMp3InitResource();
+    if (load_err >= 0) rescan_with_notice();
+
+    while (g_running) {
+        unsigned pressed = read_input();
+        int playing = g_pl.thid >= 0 && !g_pl.done;
+
+        /* ---- input ---- */
+        if (load_err < 0) {
+            /* nothing to do: the notice below explains, HOME exits */
+        } else if (g_ntracks == 0) {
+            if (pressed & PSP_CTRL_CROSS) rescan_with_notice();
+        } else if (mode == MODE_PLAYER) {
+            if (pressed & PSP_CTRL_CROSS) {
+                if (playing) { g_pl.paused = !g_pl.paused; toast(g_pl.paused ? "PAUSED" : "PLAY", NULL); }
+                else play_index(g_cur >= 0 ? g_cur : 0, 0);
+            }
+            if (pressed & PSP_CTRL_RTRIGGER) { int n = pick_next(0); play_index(n, 1); }
+            if (pressed & PSP_CTRL_LTRIGGER) {
+                if (playing && g_pl.pos_ms > 3000) play_index(g_cur, 0);        /* restart */
+                else play_index(pick_prev(), 0);
+            }
+            if (playing && (pressed & PSP_CTRL_LEFT))  g_pl.seek_s += -10;
+            if (playing && (pressed & PSP_CTRL_RIGHT)) g_pl.seek_s += 10;
+            if (pressed & (PSP_CTRL_UP | PSP_CTRL_DOWN)) {
+                g_set.volume += (pressed & PSP_CTRL_UP) ? 2 : 0;
+                g_set.volume -= (pressed & PSP_CTRL_DOWN) ? 2 : 0;
+                settings_clamp(&g_set);
+                g_pl.vol = g_set.volume;
+                char b[16]; snprintf(b, sizeof b, "%d", g_set.volume);
+                toast("VOLUME", b);
+            }
+            if (pressed & PSP_CTRL_SQUARE) { ui_settings_change(&g_set, 0, 1); toast(viz_anim_names[g_set.anim], NULL); autocycle_t = 0; }
+            if (pressed & PSP_CTRL_TRIANGLE) { ui_settings_change(&g_set, 1, 1); toast(viz_themes[g_set.theme].name, NULL); }
+            if (pressed & PSP_CTRL_CIRCLE) { g_hud = !g_hud; g_toast_t = 0; }
+            if (pressed & PSP_CTRL_START) {
+                mode = MODE_LIST;
+                sel = g_cur >= 0 ? g_cur : 0;
+                top = sel - UI_LIST_ROWS / 2; if (top < 0) top = 0;
+            }
+            if (pressed & PSP_CTRL_SELECT) mode = MODE_SETTINGS;
+        } else if (mode == MODE_LIST) {
+            if (pressed & PSP_CTRL_UP)    sel = sel > 0 ? sel - 1 : g_ntracks - 1;
+            if (pressed & PSP_CTRL_DOWN)  sel = sel < g_ntracks - 1 ? sel + 1 : 0;
+            if (pressed & PSP_CTRL_LEFT)  sel = sel > UI_LIST_ROWS ? sel - UI_LIST_ROWS : 0;
+            if (pressed & PSP_CTRL_RIGHT) sel = sel + UI_LIST_ROWS < g_ntracks ? sel + UI_LIST_ROWS : g_ntracks - 1;
+            if (sel < top) top = sel;
+            if (sel >= top + UI_LIST_ROWS) top = sel - UI_LIST_ROWS + 1;
+            if (pressed & PSP_CTRL_CROSS) { play_index(sel, 1); mode = MODE_PLAYER; }
+            if (pressed & (PSP_CTRL_START | PSP_CTRL_CIRCLE)) mode = MODE_PLAYER;
+        } else {
+            int changed = 0;
+            if (pressed & PSP_CTRL_UP)    set_sel = set_sel > 0 ? set_sel - 1 : UI_SETTING_COUNT - 1;
+            if (pressed & PSP_CTRL_DOWN)  set_sel = set_sel < UI_SETTING_COUNT - 1 ? set_sel + 1 : 0;
+            if (pressed & PSP_CTRL_LEFT)  changed |= ui_settings_change(&g_set, set_sel, -1);
+            if (pressed & (PSP_CTRL_RIGHT | PSP_CTRL_CROSS)) changed |= ui_settings_change(&g_set, set_sel, 1);
+            if (changed && set_sel == 9) apply_settings();
+            if (pressed & (PSP_CTRL_CIRCLE | PSP_CTRL_SELECT | PSP_CTRL_START)) { settings_save(); mode = MODE_PLAYER; }
+        }
+
+        /* ---- track finished by itself? ---- */
+        if (g_pl.thid >= 0 && g_pl.done) {
+            int res = g_pl.result;
+            player_stop();
+            if (res == 2) {
+                toast("CANNOT PLAY THIS FILE", NULL);
+                if (++bad_streak >= 5 || bad_streak >= g_ntracks) { bad_streak = 0; res = 0; }
+            } else {
+                bad_streak = 0;
+            }
+            if (res >= 1) { int n = pick_next(1); if (n >= 0) play_index(n, 1); }
+        }
+
+        if (g_set.keepawake && frame % 60 == 0) scePowerTick(0);
+        if (frame % 60 == 0) g_battery = scePowerGetBatteryLifePercent();
+
+        /* ---- analysis + animation ---- */
+        int active = g_pl.thid >= 0 && !g_pl.done && !g_pl.paused;
+        if (active) {
+            int16_t w[FFT_N];
+            int p = g_ring_pos - FFT_N;
+            for (int i = 0; i < FFT_N; i++) w[i] = g_ring[(p + i) & (RING_N - 1)];
+            viz_analyze(w, &g_set);
+            if (g_set.autocycle && ++autocycle_t >= 600) {
+                autocycle_t = 0;
+                g_set.anim = (g_set.anim + 1) % NUM_ANIMS;
+            }
+        } else {
+            viz_analyze(NULL, &g_set);
+        }
+        viz_draw(&g_set);
+        if (g_set.scanlines) gfx_scanlines(80);
+
+        /* ---- interface ---- */
+        if (g_toast_t > 0) g_toast_t--;
+        if (load_err < 0) {
+            char code[48];
+            snprintf(code, sizeof code, "ERROR CODE 0x%08X", (unsigned)load_err);
+            const char *l[] = { "THE PSP MP3 DECODER COULD NOT BE LOADED.", code,
+                                "PRESS HOME TO EXIT." };
+            ui_draw_notice(&g_set, "DECODER ERROR", l, 3);
+        } else if (g_ntracks == 0) {
+            const char *l[] = { "NO .MP3 FILES FOUND. LOOKED IN:",
+                                "ms0:/MUSIC   ms0:/PSP/MUSIC   ms0:/   ef0:/MUSIC",
+                                "PUT MP3 FILES IN A MUSIC FOLDER ON THE M2 CARD,",
+                                "AND START THIS APP FROM THE M2 CARD (ms0:/PSP/GAME).",
+                                "", "PRESS X TO SCAN AGAIN" };
+            ui_draw_notice(&g_set, "NO MUSIC", l, 6);
+        } else if (mode == MODE_LIST) {
+            ui_draw_list(&g_set, g_ntracks, sel, top, g_cur, track_name, g_source);
+        } else if (mode == MODE_SETTINGS) {
+            ui_draw_settings(&g_set, set_sel);
+        } else {
+            char sub[96];
+            UiInfo u;
+            memset(&u, 0, sizeof u);
+            if (g_cur >= 0) {
+                u.title = g_meta.title;
+                u.artist = g_meta.artist;
+            } else {
+                snprintf(sub, sizeof sub, "%d TRACKS FROM %s", g_ntracks, g_source);
+                u.title = "PRESS X TO PLAY";
+                u.artist = sub;
+            }
+            u.paused = !(g_pl.thid >= 0 && !g_pl.done) || g_pl.paused;
+            u.pos_ms = g_pl.pos_ms;
+            u.total_ms = g_pl.total_ms;
+            u.track_no = g_cur + 1;
+            u.track_cnt = g_ntracks;
+            u.battery = g_battery;
+            u.frame = frame;
+            u.hud = g_hud;
+            u.show_help = frame < 240;
+            u.toast = g_toast_t > 0 ? g_toast : NULL;
+            ui_draw_player(&u, &g_set);
+        }
+
+        present(2);                                  /* two vblanks = 30 fps */
+        frame++;
+    }
+
+    player_stop();
+    settings_save();
+    if (load_err >= 0) sceMp3TermResource();
+    sceKernelExitGame();
+    return 0;
+}
