@@ -2,7 +2,7 @@
 
 A small MP3 player with a retro look and five switchable animations. It plays MP3 files from the M2 card using the PSP's own hardware MP3 decoder.
 
-**Status:** the screens, animations and menus were rendered and checked on a computer. The PSP-specific part (decoding, audio, buttons) has *not* been run on a real PSP yet, because no PSP compiler was available where this was written. Expect to report back if something misbehaves.
+**Status:** the screens, animations and menus were rendered and checked on a computer, and the audio pipeline was run against a simulated PSP with a slow, stalling memory card. The real PSP is the final test: please report anything that misbehaves.
 
 ## Build it (no programming tools needed)
 
@@ -36,7 +36,8 @@ Where it looks for music, in order: `ms0:/MUSIC`, `ms0:/PSP/MUSIC`, the whole ca
 | X | Play / pause |
 | L / R | Previous / next track (L restarts the track if it has played more than 3 s) |
 | Left / Right | Seek back / forward 10 s (hold to repeat) |
-| Up / Down | (unused) Volume is changed with the PSP's own volume keys |
+| Up | Show / hide the playback statistics line (see "If the sound stutters") |
+| Down | (unused) Volume is changed with the PSP's own volume keys |
 | Square | Next animation |
 | Triangle | Next colour theme |
 | Circle | Hide / show the text overlay |
@@ -69,9 +70,25 @@ Select opens the settings; changes show live behind the menu and are saved to `s
 - Cover art is read from the MP3's ID3v2 tag. Normal (baseline) JPEG covers work; progressive JPEG and PNG covers are not supported and show the vinyl record instead.
 - Volume is not controlled in the app: use the PSP's own volume keys.
 - Seeking and mono MP3 files are the parts most likely to need adjusting after a real-hardware test.
+- While a song plays, a loader thread reads it from the card in 64 KB chunks and keeps up to 1 MB of it in memory ahead of the decoder, so slow or irregular card reads do not interrupt the sound. Jumping far inside a song (or changing tracks very quickly) can still cause a short pause while the card catches up.
 
 ## If it doesn't work
 
 - **"NO MUSIC"** screen: check the files are `.mp3` and in `MUSIC` on the M2 card, and that you started the app from the M2 card. Press X to rescan.
 - **"DECODER ERROR"** screen: the MP3 modules did not load. Note the error code shown and report it.
 - **"PLAY ERROR n: code" message:** playback stopped for that file and the app does not skip ahead, so you can see what happened. Please send me the two numbers. `n` is the step that failed: 1 open file, 2 get a decoder, 3 read data, 4 start decoder, 5 bad file info, 6 get the audio channel, 7 decode error.
+
+## If the sound stutters
+
+Press **Up** on the player screen to show a line of numbers under the title bar:
+
+`AHEAD 1024K  CARD<=12MS  DEC<=3MS  GAP<=78MS  DRY 0  BLK 16`
+
+- **AHEAD**: how much of the song is already loaded in memory (up to about 1024K). If this stays near 0, the card is the problem.
+- **CARD<=**: the slowest single read from the card, in milliseconds. A few hundred means a slow card or card reader.
+- **DEC<=**: the slowest decode step, in milliseconds.
+- **GAP<=**: the longest time between two hand-overs to the speaker. Normal is about 78 (3 blocks) or 157 at low sample rates. A much bigger number means the system paused the audio.
+- **DRY**: how many times the decoder fell behind the speaker. Should stay 0.
+- **BLK**: decoded blocks waiting, normally 14 to 16.
+
+If it still stutters, send me a photo of this line while it happens.

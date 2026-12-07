@@ -9,6 +9,7 @@
 #include <psputility.h>
 #include <psppower.h>
 #include <pspiofilemgr.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -27,10 +28,16 @@ PSP_MAIN_THREAD_ATTR(PSP_THREAD_ATTR_USER);
 #define PATH_LEN     200
 #define MP3_BUF      (32 * 1024)          /* compressed data the decoder keeps ready */
 #define PCM_BUF      (16 * 1024)
-#define RING_N       4096                 /* newest samples, for the visualiser */
+#define RING_N       16384                /* newest samples, for the visualiser */
+#define OUT_FRAMES   3456                 /* stereo frames handed to the speaker per call (~78 ms) */
 #define NBLK         16                   /* decoded blocks waiting for the speaker (~0.4 s) */
 #define PREBUF       6                    /* blocks to collect before (re)starting sound */
 #define BLK_FRAMES   1152                 /* stereo frames per MP3 block */
+#define RB_SIZE      (1024 * 1024)    /* song bytes kept in RAM ahead of the decoder (power of 2) */
+#define RB_CHUNK     (64 * 1024)          /* size of one read from the card */
+#define RB_KEEP      (64 * 1024)          /* bytes kept behind the decoder, for small rewinds */
+#define RB_SLACK     (128 * 1024)         /* a request this far past the loaded data waits instead of jumping */
+#define RB_TIMEOUT   (-3)
 
 /* ---------------- globals ---------------- */
 
@@ -50,19 +57,30 @@ typedef struct {
     volatile int dec_done, info_ready, fin_dec, fin_out;
     volatile int result, err_stage, err_code;     /* result: 0 stopped, 1 finished, 2 error */
     volatile int pos_ms, total_ms, rate, spf;
-    SceUID th_dec, th_out;
+    volatile int dry, gap_max_ms, dec_max_ms;     /* statistics for the Up-button info line */
+    SceUID th_dec, th_out, th_ldr;
     int start;
     char path[PATH_LEN];
 } Player;
-static Player g_pl = { .th_dec = -1, .th_out = -1 };
+static Player g_pl = { .th_dec = -1, .th_out = -1, .th_ldr = -1 };
+
+/* The loader thread reads the song from the card in big aligned chunks into this ring.
+ * The byte at file offset f lives at g_rb[f & (RB_SIZE - 1)]; file bytes [lo, hi) are valid. */
+static unsigned char g_rb[RB_SIZE] __attribute__((aligned(64)));
+static struct {
+    volatile uint32_t lo, hi, seek_to;
+    volatile int seek_req, ready, eof, err, done, max_ms;
+    uint32_t size, end;                           /* file size; end of the audio (ID3v1 tag excluded) */
+} g_ld;
 
 static unsigned char g_mp3buf[MP3_BUF + 2048] __attribute__((aligned(64)));
 static short g_pcm[PCM_BUF / 2] __attribute__((aligned(64)));
 static short g_blk[NBLK][BLK_FRAMES * 2] __attribute__((aligned(64)));   /* decoded audio ring */
-static int g_blk_n[NBLK];
 static long long g_blk_pos[NBLK];
 static volatile int g_wr, g_rd;                   /* ring write / read counters */
-static int g_src_rate, g_src_spf;                 /* audio channel we currently hold (0 = none) */
+static short g_out[3][OUT_FRAMES * 2] __attribute__((aligned(64)));   /* what the speaker is fed from */
+static int g_src_rate, g_src_n;                   /* audio channel we currently hold (0 = none) */
+static volatile int g_viz_lag;                    /* how far the newest queued sound is ahead of what you hear */
 static short g_ring[RING_N];
 static volatile int g_ring_pos;
 
@@ -199,16 +217,121 @@ static const char *track_name(int i)
  * of decoded blocks. out_thread plays those blocks. Because the ring holds
  * about 0.4 s, a slow read from the card no longer interrupts the sound. */
 
-static int fill_stream(int fd, int h)
+static unsigned now_us(void) { return (unsigned)sceKernelGetSystemTimeLow(); }
+
+/* loader_thread: the only code that touches the card while a song plays. It reads 64 KB at a
+ * time (sector aligned, straight into g_rb) and stays up to ~2 MB ahead of the decoder. */
+static int loader_thread(SceSize args, void *argp)
+{
+    SceUID fd;
+    int fails = 0, size;
+    uint32_t first;
+    (void)args; (void)argp;
+
+    fd = sceIoOpen(g_pl.path, PSP_O_RDONLY, 0777);
+    if (fd < 0) { g_ld.err = fd; goto out; }
+    size = sceIoLseek32(fd, 0, PSP_SEEK_END);
+    if (size <= 0) { g_ld.err = size < 0 ? size : -1; goto out; }
+    g_ld.size = g_ld.end = (uint32_t)size;
+    if (size > g_pl.start + 128) {                           /* ignore an ID3v1 tag at the end */
+        unsigned char tag[3];
+        if (sceIoLseek32(fd, size - 128, PSP_SEEK_SET) >= 0 && sceIoRead(fd, tag, 3) == 3 && !memcmp(tag, "TAG", 3))
+            g_ld.end = (uint32_t)size - 128;
+    }
+    first = (uint32_t)g_pl.start & ~511u;
+    if (sceIoLseek32(fd, (int)first, PSP_SEEK_SET) < 0) { g_ld.err = -2; goto out; }
+    g_ld.lo = g_ld.hi = first;
+    g_ld.ready = 1;
+
+    while (!g_pl.stop) {
+        if (g_ld.seek_req) {                                 /* decoder jumped somewhere else */
+            uint32_t off = g_ld.seek_to & ~511u;
+            if (sceIoLseek32(fd, (int)off, PSP_SEEK_SET) < 0) { g_ld.err = -2; g_ld.seek_req = 0; break; }
+            g_ld.lo = g_ld.hi = off;
+            g_ld.eof = 0;
+            g_ld.seek_req = 0;
+            continue;
+        }
+        uint32_t hi = g_ld.hi;
+        if (g_ld.eof || hi >= g_ld.size) { g_ld.eof = 1; sceKernelDelayThread(8000); continue; }
+        uint32_t n = RB_CHUNK - (hi & (RB_CHUNK - 1));       /* every read after the first ends on a 64 KB boundary */
+        if (n > g_ld.size - hi) n = g_ld.size - hi;
+        if (RB_SIZE - (hi - g_ld.lo) < n) { sceKernelDelayThread(8000); continue; }   /* ring is full */
+
+        unsigned t0 = now_us();
+        int r = sceIoRead(fd, g_rb + (hi & (RB_SIZE - 1)), (SceSize)n);
+        int ms = (int)((now_us() - t0) / 1000);
+        if (ms > g_ld.max_ms) g_ld.max_ms = ms;
+        if (g_ld.seek_req) continue;                         /* the decoder moved while we read: drop this chunk */
+        if (r > 0) {
+            g_ld.hi = hi + (uint32_t)r;
+            fails = 0;
+        } else if (r == 0) {
+            g_ld.eof = 1;                                    /* file is shorter than it claimed */
+        } else {
+            if (++fails >= 5) { g_ld.err = r; break; }
+            sceKernelDelayThread(50000);
+            sceIoLseek32(fd, (int)hi, PSP_SEEK_SET);         /* try the same chunk again */
+        }
+    }
+
+out:
+    if (fd >= 0) sceIoClose(fd);
+    g_ld.done = 1;
+    return 0;
+}
+
+/* Copy song bytes starting at file offset `off` into dst (waits until all `want` bytes are
+ * loaded). Returns the count, 0 at the end of the audio, or a negative number on failure. */
+static int rb_read(uint32_t off, unsigned char *dst, int want)
+{
+    int waited = 0;
+    if (off >= g_ld.end) return 0;
+    if ((uint32_t)want > g_ld.end - off) want = (int)(g_ld.end - off);
+
+    if (off < g_ld.lo || off > g_ld.hi + RB_SLACK) {         /* not in the ring: make the loader jump */
+        g_ld.seek_to = off;
+        g_ld.seek_req = 1;
+        while (g_ld.seek_req) {
+            if (g_ld.err < 0) return g_ld.err;
+            if (g_pl.stop || g_ld.done) return -1;
+            sceKernelDelayThread(1000);
+        }
+    }
+    {   /* let the loader reuse everything well behind us */
+        uint32_t nl = off > RB_KEEP ? off - RB_KEEP : 0, hi = g_ld.hi;
+        if (nl > hi) nl = hi;
+        if (nl > g_ld.lo) g_ld.lo = nl;
+    }
+    for (uint32_t need = off + (uint32_t)want; g_ld.hi < need; ) {
+        if (g_ld.err < 0) return g_ld.err;
+        if (g_ld.eof) break;
+        if (g_pl.stop) return -1;
+        if (waited >= 20000) return RB_TIMEOUT;
+        sceKernelDelayThread(1000);
+        waited += 1;
+    }
+    uint32_t hi = g_ld.hi;
+    if (hi <= off) return 0;
+    uint32_t avail = hi - off;
+    int n = (uint32_t)want < avail ? want : (int)avail;
+    uint32_t idx = off & (RB_SIZE - 1);
+    int first = (int)(RB_SIZE - idx);
+    if (first > n) first = n;
+    memcpy(dst, g_rb + idx, (size_t)first);
+    if (n > first) memcpy(dst + first, g_rb, (size_t)(n - first));
+    return n;
+}
+
+static int fill_stream(int h)
 {
     unsigned char *dst;
     SceInt32 towrite, srcpos;
     int r = sceMp3GetInfoToAddStreamData(h, &dst, &towrite, &srcpos);
     if (r < 0) return r;
     if (towrite <= 0) return 0;
-    if (sceIoLseek32(fd, srcpos, PSP_SEEK_SET) < 0) return -1;
-    int n = sceIoRead(fd, dst, towrite);
-    if (n <= 0) return n;                                    /* 0 = end of file */
+    int n = rb_read((uint32_t)srcpos, dst, (int)towrite);
+    if (n <= 0) return n;                                    /* 0 = end of the audio */
     r = sceMp3NotifyAddStreamData(h, n);
     return r < 0 ? -1 : n;
 }
@@ -223,18 +346,14 @@ static void set_error(int stage, int code)
 static int dec_thread(SceSize args, void *argp)
 {
     SceMp3InitArg arg;
-    int fd, h = -1, end, rate, ch, spf, kbps, r, tries;
+    int h = -1, end, rate, ch, spf, kbps, r, tries;
     long long pos = 0;
     (void)args; (void)argp;
 
-    fd = sceIoOpen(g_pl.path, PSP_O_RDONLY, 0777);
-    if (fd < 0) { set_error(1, fd); goto out; }
-    end = sceIoLseek32(fd, 0, PSP_SEEK_END);
-    if (end > g_pl.start + 128) {                            /* ignore an ID3v1 tag at the end */
-        unsigned char tag[3];
-        sceIoLseek32(fd, end - 128, PSP_SEEK_SET);
-        if (sceIoRead(fd, tag, 3) == 3 && !memcmp(tag, "TAG", 3)) end -= 128;
-    }
+    while (!g_ld.ready && g_ld.err == 0 && !g_pl.stop) sceKernelDelayThread(1000);   /* loader opens the file */
+    if (g_pl.stop) goto out;
+    if (!g_ld.ready) { set_error(1, g_ld.err); goto out; }
+    end = (int)g_ld.end;
 
     memset(&arg, 0, sizeof arg);
     arg.mp3StreamStart = g_pl.start;
@@ -249,8 +368,8 @@ static int dec_thread(SceSize args, void *argp)
         sceKernelDelayThread(60000);
     }
     if (h < 0) { if (!g_pl.stop) set_error(2, h); goto out; }
-    r = fill_stream(fd, h);
-    if (r < 0) { set_error(3, r); goto out; }
+    r = fill_stream(h);
+    if (r < 0) { if (!g_pl.stop) set_error(3, g_ld.err < 0 ? g_ld.err : r); goto out; }
     r = sceMp3Init(h);
     if (r < 0) { set_error(4, r); goto out; }
 
@@ -278,14 +397,23 @@ static int dec_thread(SceSize args, void *argp)
             r = sceMp3ResetPlayPositionByFrame(h, (SceUInt32)fr);
             if (r >= 0) {
                 pos = fr * spf;
-                fill_stream(fd, h);
+                fill_stream(h);
             }
         }
         if (g_wr - g_rd >= NBLK) { sceKernelDelayThread(4000); continue; }   /* ring is full */
-        if (sceMp3CheckStreamDataNeeded(h) > 0) fill_stream(fd, h);
+        if (sceMp3CheckStreamDataNeeded(h) > 0) {
+            r = fill_stream(h);
+            if (r < 0 && !g_pl.stop && (g_ld.err < 0 || r == RB_TIMEOUT)) {   /* the card failed */
+                set_error(3, g_ld.err < 0 ? g_ld.err : r);
+                break;
+            }
+        }
 
         short *pcm = NULL;
+        unsigned td = now_us();
         int bytes = sceMp3Decode(h, &pcm);
+        td = (now_us() - td) / 1000;
+        if ((int)td > g_pl.dec_max_ms) g_pl.dec_max_ms = (int)td;
         if (bytes <= 0 || !pcm) {                            /* 0 = finished; < 0 = error */
             if (bytes < 0 && pos < 5LL * rate) set_error(7, bytes);
             else g_pl.result = 1;
@@ -301,7 +429,6 @@ static int dec_thread(SceSize args, void *argp)
             o[2 * i + 1] = stereo ? pcm[2 * i + 1] : pcm[i];
         }
         for (int i = n; i < spf; i++) o[2 * i] = o[2 * i + 1] = 0;
-        g_blk_n[slot] = n;
         g_blk_pos[slot] = pos;
         pos += n;
         g_wr++;                                              /* publish the block */
@@ -309,7 +436,6 @@ static int dec_thread(SceSize args, void *argp)
 
 out:
     if (h >= 0) sceMp3ReleaseMp3Handle(h);
-    if (fd >= 0) sceIoClose(fd);
     g_pl.dec_done = 1;
     g_pl.fin_dec = 1;
     return 0;
@@ -317,7 +443,8 @@ out:
 
 static int out_thread(SceSize args, void *argp)
 {
-    int started = 0, tries, r = -1, rate, spf;
+    int started = 0, late = 0, tries, r = -1, rate, spf, G, outn, ob = 0;
+    unsigned t_prev = 0;                                     /* when the previous block was handed over */
     (void)args; (void)argp;
 
     while (!g_pl.stop && !g_pl.info_ready && !g_pl.dec_done) sceKernelDelayThread(2000);
@@ -325,12 +452,18 @@ static int out_thread(SceSize args, void *argp)
     rate = g_pl.rate;
     spf = g_pl.spf;
 
+    /* One speaker call carries several MP3 blocks (about 78 ms), so a short hiccup in the
+     * system cannot run the speaker dry. */
+    G = OUT_FRAMES / spf;
+    if (G < 1) G = 1;
+    outn = G * spf;
+
     /* keep the audio channel between tracks; only change it if the format differs */
-    if (g_src_spf != spf || g_src_rate != rate) {
-        if (g_src_spf) sceAudioSRCChRelease();
-        g_src_spf = g_src_rate = 0;
+    if (g_src_n != outn || g_src_rate != rate) {
+        if (g_src_n) sceAudioSRCChRelease();
+        g_src_n = g_src_rate = 0;
         for (tries = 0; tries < 12 && !g_pl.stop; tries++) {
-            r = sceAudioSRCChReserve(spf, rate, 2);
+            r = sceAudioSRCChReserve(outn, rate, 2);
             if (r >= 0) break;
             sceKernelDelayThread(60000);
         }
@@ -338,31 +471,50 @@ static int out_thread(SceSize args, void *argp)
             if (!g_pl.stop) { set_error(6, r); g_pl.stop = 1; }
             goto out;
         }
-        g_src_spf = spf;
+        g_src_n = outn;
         g_src_rate = rate;
     }
+    g_viz_lag = outn * 3 / 2;
 
     while (!g_pl.stop) {
-        if (g_pl.paused) { sceKernelDelayThread(20000); continue; }
+        if (g_pl.paused) { t_prev = 0; sceKernelDelayThread(20000); continue; }
         int avail = g_wr - g_rd;
-        if (avail <= 0) {
-            if (g_pl.dec_done) break;                        /* everything has been played */
-            started = 0;                                     /* ran dry: refill before going on */
+        if (avail < G && !(g_pl.dec_done && avail > 0)) {
+            if (avail <= 0 && g_pl.dec_done) break;          /* everything has been played */
+            if (started && !late) { g_pl.dry++; late = 1; }  /* decoder fell behind the speaker */
+            if (avail <= 0) { started = 0; t_prev = 0; }     /* completely empty: refill before going on */
             sceKernelDelayThread(2000);
             continue;
         }
+        late = 0;
         if (!started) {
             if (avail < PREBUF && !g_pl.dec_done) { sceKernelDelayThread(2000); continue; }
             started = 1;
         }
-        int i = g_rd % NBLK, n = g_blk_n[i];
-        for (int k = 0; k < n; k++) {                        /* mono copy for the visualiser */
-            g_ring[g_ring_pos & (RING_N - 1)] = (short)(((int)g_blk[i][2 * k] + g_blk[i][2 * k + 1]) / 2);
-            g_ring_pos++;
+        int take = avail < G ? avail : G;                    /* a short last group is padded with silence */
+        short *o = g_out[ob];
+        ob = (ob + 1) % 3;
+        g_pl.pos_ms = (int)(g_blk_pos[g_rd % NBLK] * 1000 / rate);
+        int ring_pos = g_ring_pos;
+        for (int b = 0; b < G; b++) {
+            short *d = o + (size_t)b * spf * 2;
+            if (b < take) {
+                const short *src = g_blk[(g_rd + b) % NBLK];
+                memcpy(d, src, (size_t)spf * 4);
+                for (int k = 0; k < spf; k++)                /* mono copy for the visualiser */
+                    g_ring[(ring_pos + k) & (RING_N - 1)] = (short)(((int)src[2 * k] + src[2 * k + 1]) / 2);
+                ring_pos += spf;
+            } else {
+                memset(d, 0, (size_t)spf * 4);
+            }
         }
-        g_pl.pos_ms = (int)(g_blk_pos[i] * 1000 / rate);
-        sceAudioSRCOutputBlocking(PSP_AUDIO_VOLUME_MAX, g_blk[i]);   /* loudness: the PSP volume keys */
-        g_rd++;
+        g_ring_pos = ring_pos;
+        g_rd += take;                                        /* the decoder may reuse those slots now */
+
+        unsigned tn = now_us();
+        if (t_prev && (int)((tn - t_prev) / 1000) > g_pl.gap_max_ms) g_pl.gap_max_ms = (int)((tn - t_prev) / 1000);
+        t_prev = tn;
+        sceAudioSRCOutputBlocking(PSP_AUDIO_VOLUME_MAX, o);  /* loudness: the PSP volume keys */
     }
 
 out:
@@ -373,14 +525,20 @@ out:
 /* ---------------- player control ---------------- */
 
 static int g_hist[64], g_hist_n;
+static int g_cover_pending;                       /* load the cover once the sound is flowing */
 
 static void player_stop(void)
 {
-    if (g_pl.th_dec < 0 && g_pl.th_out < 0) return;
+    SceUID *t[3] = { &g_pl.th_dec, &g_pl.th_out, &g_pl.th_ldr };
+    g_cover_pending = 0;
+    if (g_pl.th_dec < 0 && g_pl.th_out < 0 && g_pl.th_ldr < 0) return;
     g_pl.stop = 1;
-    if (g_pl.th_dec >= 0) { sceKernelWaitThreadEnd(g_pl.th_dec, NULL); sceKernelDeleteThread(g_pl.th_dec); }
-    if (g_pl.th_out >= 0) { sceKernelWaitThreadEnd(g_pl.th_out, NULL); sceKernelDeleteThread(g_pl.th_out); }
-    g_pl.th_dec = g_pl.th_out = -1;
+    for (int i = 0; i < 3; i++) {
+        if (*t[i] < 0) continue;
+        sceKernelWaitThreadEnd(*t[i], NULL);
+        sceKernelDeleteThread(*t[i]);
+        *t[i] = -1;
+    }
 }
 
 static int player_active(void)   { return g_pl.th_dec >= 0; }
@@ -418,21 +576,29 @@ static int player_start(int idx, int push_history)
     g_pl.dec_done = 0; g_pl.info_ready = 0; g_pl.fin_dec = 0; g_pl.fin_out = 0;
     g_pl.result = 0; g_pl.err_stage = 0; g_pl.err_code = 0;
     g_pl.pos_ms = 0; g_pl.total_ms = 0;
+    g_pl.dry = 0; g_pl.gap_max_ms = 0; g_pl.dec_max_ms = 0;
     g_wr = g_rd = 0;
+    g_ld.lo = g_ld.hi = g_ld.seek_to = 0;
+    g_ld.seek_req = g_ld.ready = g_ld.eof = g_ld.err = g_ld.done = g_ld.max_ms = 0;
+    g_ld.size = g_ld.end = 0;
 
     g_pl.th_out = sceKernelCreateThread("mp3_out", out_thread, 0x12, 0x4000, PSP_THREAD_ATTR_USER, NULL);
     g_pl.th_dec = sceKernelCreateThread("mp3_dec", dec_thread, 0x14, 0x10000, PSP_THREAD_ATTR_USER, NULL);
-    if (g_pl.th_out < 0 || g_pl.th_dec < 0) {
+    g_pl.th_ldr = sceKernelCreateThread("mp3_load", loader_thread, 0x16, 0x4000, PSP_THREAD_ATTR_USER, NULL);
+    if (g_pl.th_out < 0 || g_pl.th_dec < 0 || g_pl.th_ldr < 0) {
         if (g_pl.th_out >= 0) sceKernelDeleteThread(g_pl.th_out);
         if (g_pl.th_dec >= 0) sceKernelDeleteThread(g_pl.th_dec);
-        g_pl.th_dec = g_pl.th_out = -1;
+        if (g_pl.th_ldr >= 0) sceKernelDeleteThread(g_pl.th_ldr);
+        g_pl.th_dec = g_pl.th_out = g_pl.th_ldr = -1;
         return -1;
     }
+    sceKernelStartThread(g_pl.th_ldr, 0, NULL);
     sceKernelStartThread(g_pl.th_dec, 0, NULL);
     sceKernelStartThread(g_pl.th_out, 0, NULL);
 
-    if (g_set.cover) meta_load_cover(g_paths[idx], &g_meta);   /* sound is already playing */
-    else cover_clear();
+    /* the cover is read later (see cover_due) so it never competes with the first song data */
+    cover_clear();                                           /* vinyl until the new cover is ready */
+    g_cover_pending = g_set.cover;
     return 0;
 }
 
@@ -485,6 +651,7 @@ static void present(int vblanks)
 static unsigned g_prev_btn;
 static int g_hold[4];
 static int g_hud = 1;
+static int g_info;                                /* Up button: playback statistics line */
 static int g_battery = -1;
 static const unsigned k_dirs[4] = { PSP_CTRL_UP, PSP_CTRL_DOWN, PSP_CTRL_LEFT, PSP_CTRL_RIGHT };
 
@@ -586,6 +753,7 @@ int main(int argc, char **argv)
             }
             if (playing && (pressed & PSP_CTRL_LEFT))  g_pl.seek_s += -10;
             if (playing && (pressed & PSP_CTRL_RIGHT)) g_pl.seek_s += 10;
+            if (pressed & PSP_CTRL_UP) g_info = !g_info;                  /* show / hide the stats line */
             if (pressed & PSP_CTRL_SQUARE) { ui_settings_change(&g_set, 0, 1); toast(viz_anim_names[g_set.anim], NULL); autocycle_t = 0; }
             if (pressed & PSP_CTRL_TRIANGLE) { ui_settings_change(&g_set, 1, 1); toast(viz_themes[g_set.theme].name, NULL); }
             if (pressed & PSP_CTRL_CIRCLE) { g_hud = !g_hud; g_toast_t = 0; }
@@ -616,6 +784,13 @@ int main(int argc, char **argv)
             if (pressed & (PSP_CTRL_CIRCLE | PSP_CTRL_SELECT | PSP_CTRL_START)) { settings_save(); mode = MODE_PLAYER; }
         }
 
+        /* ---- cover art: read once the sound is flowing and the first seconds are loaded ---- */
+        if (g_cover_pending && player_active() && g_pl.info_ready && g_wr >= PREBUF &&
+            (g_ld.hi - g_ld.lo >= 256 * 1024 || g_ld.eof) && g_cur >= 0) {
+            g_cover_pending = 0;
+            meta_load_cover(g_paths[g_cur], &g_meta);
+        }
+
         /* ---- track finished by itself, or failed? ---- */
         if (player_active() && player_finished()) {
             int res = g_pl.result, stage = g_pl.err_stage, code = g_pl.err_code;
@@ -636,7 +811,7 @@ int main(int argc, char **argv)
         int active = player_active() && !player_finished() && !g_pl.paused;
         if (active) {
             int16_t w[FFT_N];
-            int p = g_ring_pos - FFT_N;
+            int p = g_ring_pos - g_viz_lag - FFT_N;
             for (int i = 0; i < FFT_N; i++) w[i] = g_ring[(p + i) & (RING_N - 1)];
             viz_analyze(w, &g_set);
             if (g_set.autocycle && ++autocycle_t >= 600) {
@@ -691,6 +866,15 @@ int main(int argc, char **argv)
             u.show_help = frame < 240;
             u.toast = g_toast_t > 0 ? g_toast : NULL;
             ui_draw_player(&u, &g_set);
+            if (g_info) {                                /* what the audio pipeline is doing right now */
+                char st[96];
+                const Theme *t = &viz_themes[g_set.theme];
+                snprintf(st, sizeof st, "AHEAD %dK  CARD<=%dMS  DEC<=%dMS  GAP<=%dMS  DRY %d  BLK %d",
+                         (int)((g_ld.hi - g_ld.lo) / 1024), g_ld.max_ms, g_pl.dec_max_ms,
+                         g_pl.gap_max_ms, g_pl.dry, g_wr - g_rd);
+                gfx_rect(0, 17, SCR_W, 11, t->bg);
+                gfx_text(6, 19, st, t->text, 1);
+            }
         }
 
         present(2);                                  /* two vblanks = 30 fps */
@@ -698,7 +882,7 @@ int main(int argc, char **argv)
     }
 
     player_stop();
-    if (g_src_spf) sceAudioSRCChRelease();
+    if (g_src_n) sceAudioSRCChRelease();
     settings_save();
     if (load_err >= 0) sceMp3TermResource();
     sceKernelExitGame();
