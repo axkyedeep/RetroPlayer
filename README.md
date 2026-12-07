@@ -37,20 +37,21 @@ Where it looks for music, in order: `ms0:/MUSIC`, `ms0:/PSP/MUSIC`, the whole ca
 | L / R | Previous / next track (L restarts the track if it has played more than 3 s) |
 | Left / Right | Seek back / forward 10 s (hold to repeat) |
 | Up | Show / hide the playback statistics line (see "If the sound stutters") |
-| Down | (unused) Volume is changed with the PSP's own volume keys |
+| Down | Next sound preset (Normal, Bass Boost, Bass Max, Hip Hop, Dance, Rock, Pop, Jazz, Classical, Vocal, Treble) |
 | Square | Next animation |
 | Triangle | Next colour theme |
 | Circle | Hide / show the text overlay |
 | Select | Settings |
-| Start | Track list |
+| Start | Library (song list) |
 
-In the track list: Up/Down move, Left/Right page, X plays, Start or Circle goes back. Press **Home** to quit.
+In the library: Up/Down move, Left/Right page, **Triangle** jumps to the song that is playing, X plays, Start or Circle goes back. The library shows only song names (no folders, no `.mp3`, no leading track numbers like `03 - `); a long name scrolls when you select it. Press **Home** to quit. Volume is changed with the PSP's own volume keys.
 
 ## Customising
 
 Select opens the settings; changes show live behind the menu and are saved to `settings.cfg` next to the EBOOT.
 
 - **Animation:** Spectrum, Scope, Starfield, Plasma, Synthwave
+- **Sound:** Normal, Bass Boost, Bass Max, Hip Hop, Dance, Rock, Pop, Jazz, Classical, Vocal, Treble. This is a 5-band equaliser; the active preset is shown at the bottom of the player screen (`EQ JAZZ`). Presets lower the overall level a little to avoid distortion, so raise the PSP volume if needed. Press **Down** on the player screen to cycle presets without opening the menu
 - **Colour theme:** Amber CRT, Green Phosphor, Synthwave, Ice, Game Boy
 - **Cover art:** Off, Colour (the real picture) or Themed (the picture recoloured in the theme's colours). The cover sits in a framed tile that hops on the beat; songs without a usable cover show a spinning vinyl record
 - **Sensitivity** and **Speed** of the animations
@@ -66,7 +67,7 @@ Select opens the settings; changes show live behind the menu and are saved to `s
 - **MP3 only.** The PSP's decoder handles nothing else here. Convert other formats first, for example:
   `ffmpeg -i song.flac -codec:a libmp3lame -q:a 2 song.mp3`
 - The total time shown is estimated from the bit rate, so it can be off for variable-bit-rate files (marked with `~`).
-- Titles and artists come from ID3v2.3 / v2.4 tags; text outside plain ASCII shows as `?`. Without a tag the file name and folder name are used.
+- Library names come from the file names. Titles and artists on the player screen come from ID3v2.3 / v2.4 tags; text outside plain ASCII shows as `?`. Without a tag the file name and folder name are used.
 - Cover art is read from the MP3's ID3v2 tag. Normal (baseline) JPEG covers work; progressive JPEG and PNG covers are not supported and show the vinyl record instead.
 - Volume is not controlled in the app: use the PSP's own volume keys.
 - Seeking and mono MP3 files are the parts most likely to need adjusting after a real-hardware test.
@@ -82,11 +83,12 @@ Select opens the settings; changes show live behind the menu and are saved to `s
 
 Press **Up** on the player screen to show a line of numbers under the title bar:
 
-`AHEAD 1024K  CARD<=12MS  DEC<=3MS  GAP<=78MS  DRY 0  BLK 16`
+`AHEAD 1024K  CARD<=12MS  DEC<=3MS  EQ<=4MS  GAP<=78MS  DRY 0  BLK 16`
 
 - **AHEAD**: how much of the song is already loaded in memory (up to about 1024K). If this stays near 0, the card is the problem.
 - **CARD<=**: the slowest single read from the card, in milliseconds. A few hundred means a slow card or card reader.
 - **DEC<=**: the slowest decode step, in milliseconds.
+- **EQ<=**: the slowest pass of the sound-preset filter, in milliseconds (0 when the preset is Normal). It should stay far below 78.
 - **GAP<=**: the longest time between two hand-overs to the speaker. Normal is about 78 (3 blocks) or 157 at low sample rates. A much bigger number means the system paused the audio.
 - **DRY**: how many times the decoder fell behind the speaker. Should stay 0.
 - **BLK**: decoded blocks waiting, normally 14 to 16.

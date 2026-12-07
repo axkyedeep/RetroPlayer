@@ -1,5 +1,5 @@
 TARGET = RetroPlayer
-OBJS = src/main.o src/gfx.o src/viz.o src/ui.o src/cover.o src/meta.o
+OBJS = src/main.o src/gfx.o src/viz.o src/ui.o src/cover.o src/meta.o src/eq.o
 
 CFLAGS = -O2 -G0 -Wall -std=gnu99
 CXXFLAGS = $(CFLAGS) -fno-exceptions -fno-rtti
