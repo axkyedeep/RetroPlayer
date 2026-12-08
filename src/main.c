@@ -9,6 +9,7 @@
 #include <psputility.h>
 #include <psppower.h>
 #include <pspiofilemgr.h>
+#include <ctype.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -20,6 +21,7 @@
 #include "ui.h"
 #include "cover.h"
 #include "meta.h"
+#include "eq.h"
 
 PSP_MODULE_INFO("RetroPlayer", PSP_MODULE_USER, 1, 0);
 PSP_MAIN_THREAD_ATTR(PSP_THREAD_ATTR_USER);
@@ -57,7 +59,7 @@ typedef struct {
     volatile int dec_done, info_ready, fin_dec, fin_out;
     volatile int result, err_stage, err_code;     /* result: 0 stopped, 1 finished, 2 error */
     volatile int pos_ms, total_ms, rate, spf;
-    volatile int dry, gap_max_ms, dec_max_ms;     /* statistics for the Up-button info line */
+    volatile int dry, gap_max_ms, dec_max_ms, eq_max_ms;     /* statistics for the Up-button info line */
     SceUID th_dec, th_out, th_ldr;
     int start;
     char path[PATH_LEN];
@@ -80,6 +82,7 @@ static long long g_blk_pos[NBLK];
 static volatile int g_wr, g_rd;                   /* ring write / read counters */
 static short g_out[3][OUT_FRAMES * 2] __attribute__((aligned(64)));   /* what the speaker is fed from */
 static int g_src_rate, g_src_n;                   /* audio channel we currently hold (0 = none) */
+static Eq g_eq;                                   /* sound preset filter (output thread only) */
 static volatile int g_viz_lag;                    /* how far the newest queued sound is ahead of what you hear */
 static short g_ring[RING_N];
 static volatile int g_ring_pos;
@@ -200,15 +203,56 @@ static void scan_music(void)
     if (g_ntracks > 1) qsort(g_paths, g_ntracks, PATH_LEN, path_cmp);
 }
 
-/* name shown in the list: path below the music root, without ".mp3" */
+/* Song name from a file path: no folders, no ".mp3", no leading track number ("03 - ", "03. ")
+ * and underscores shown as spaces.  "Music/Album/03 - Some_Song.mp3" -> "Some Song". */
+static void clean_name(const char *path, char *out, int outsz)
+{
+    char tmp[PATH_LEN];
+    const char *b = strrchr(path, '/');
+    b = b ? b + 1 : path;
+    snprintf(tmp, sizeof tmp, "%s", b);
+    size_t l = strlen(tmp);
+    if (l > 4 && has_mp3_ext(tmp)) tmp[l - 4] = 0;
+    snprintf(out, outsz, "%s", tmp);                          /* fallback: the plain file name */
+
+    /* leading track number: 1-3 digits, then a separator (- . ) _) and the real name */
+    const char *q = tmp;
+    int nd = 0;
+    while (isdigit((unsigned char)*q) && nd < 4) { q++; nd++; }
+    if (nd >= 1 && nd <= 3) {
+        const char *r = q;
+        int spaced = 0;
+        while (*r == ' ') { r++; spaced = 1; }
+        if (*r == '-' || *r == '.' || *r == ')' || *r == '_') {
+            r++;
+            while (*r == ' ' || *r == '-' || *r == '.' || *r == '_') { if (*r == ' ') spaced = 1; r++; }
+            /* "1.5 Hours" and "1-800" keep their numbers; "07 - 7 Rings" and "03. Song" lose the prefix */
+            if (*r && (spaced || !isdigit((unsigned char)*r))) q = r; else q = tmp;
+        } else {
+            q = tmp;
+        }
+    } else {
+        q = tmp;
+    }
+    for (char *p = tmp; *p; p++) if (*p == '_') *p = ' ';        /* underscores read as spaces */
+    char w[PATH_LEN];
+    int n = 0, prev_space = 1;
+    for (; *q && n < (int)sizeof w - 1; q++) {                 /* collapse repeated spaces */
+        int sp = *q == ' ';
+        if (sp && prev_space) continue;
+        w[n++] = *q;
+        prev_space = sp;
+    }
+    while (n > 0 && w[n - 1] == ' ') n--;
+    w[n] = 0;
+    if (n > 0) snprintf(out, outsz, "%s", w);
+}
+
+/* name shown in the library */
 static const char *track_name(int i)
 {
     static char buf[PATH_LEN];
-    const char *p = g_paths[i] + strlen(g_source);
-    while (*p == '/') p++;
-    snprintf(buf, sizeof buf, "%s", p);
-    size_t l = strlen(buf);
-    if (l > 4) buf[l - 4] = 0;
+    clean_name(g_paths[i], buf, sizeof buf);
     return buf;
 }
 
@@ -475,6 +519,7 @@ static int out_thread(SceSize args, void *argp)
         g_src_rate = rate;
     }
     g_viz_lag = outn * 3 / 2;
+    eq_init(&g_eq, rate, g_set.eq);
 
     while (!g_pl.stop) {
         if (g_pl.paused) { t_prev = 0; sceKernelDelayThread(20000); continue; }
@@ -495,21 +540,26 @@ static int out_thread(SceSize args, void *argp)
         short *o = g_out[ob];
         ob = (ob + 1) % 3;
         g_pl.pos_ms = (int)(g_blk_pos[g_rd % NBLK] * 1000 / rate);
-        int ring_pos = g_ring_pos;
         for (int b = 0; b < G; b++) {
             short *d = o + (size_t)b * spf * 2;
-            if (b < take) {
-                const short *src = g_blk[(g_rd + b) % NBLK];
-                memcpy(d, src, (size_t)spf * 4);
-                for (int k = 0; k < spf; k++)                /* mono copy for the visualiser */
-                    g_ring[(ring_pos + k) & (RING_N - 1)] = (short)(((int)src[2 * k] + src[2 * k + 1]) / 2);
-                ring_pos += spf;
-            } else {
-                memset(d, 0, (size_t)spf * 4);
-            }
+            if (b < take) memcpy(d, g_blk[(g_rd + b) % NBLK], (size_t)spf * 4);
+            else memset(d, 0, (size_t)spf * 4);
         }
-        g_ring_pos = ring_pos;
         g_rd += take;                                        /* the decoder may reuse those slots now */
+
+        {   /* sound preset (bass boost, jazz, ...) */
+            int want = g_set.eq;
+            if (want != g_eq.preset) eq_select(&g_eq, want);
+            unsigned te = now_us();
+            eq_process(&g_eq, o, outn);
+            int tms = (int)((now_us() - te) / 1000);
+            if (tms > g_pl.eq_max_ms) g_pl.eq_max_ms = tms;
+        }
+        int ring_pos = g_ring_pos;
+        for (int k = 0; k < take * spf; k++)                 /* mono copy for the visualiser */
+            g_ring[(ring_pos + k) & (RING_N - 1)] = (short)(((int)o[2 * k] + o[2 * k + 1]) / 2);
+        ring_pos += take * spf;
+        g_ring_pos = ring_pos;
 
         unsigned tn = now_us();
         if (t_prev && (int)((tn - t_prev) / 1000) > g_pl.gap_max_ms) g_pl.gap_max_ms = (int)((tn - t_prev) / 1000);
@@ -559,11 +609,7 @@ static int player_start(int idx, int push_history)
     }
     g_cur = idx;
     meta_read(g_paths[idx], &g_meta);
-    if (!g_meta.title[0]) {
-        snprintf(g_meta.title, sizeof g_meta.title, "%s", base_name(g_paths[idx]));
-        size_t l = strlen(g_meta.title);
-        if (l > 4) g_meta.title[l - 4] = 0;
-    }
+    if (!g_meta.title[0]) clean_name(g_paths[idx], g_meta.title, sizeof g_meta.title);
     if (!g_meta.artist[0]) {                                 /* fall back to the folder name */
         char tmp[PATH_LEN];
         snprintf(tmp, sizeof tmp, "%s", g_paths[idx]);
@@ -576,7 +622,7 @@ static int player_start(int idx, int push_history)
     g_pl.dec_done = 0; g_pl.info_ready = 0; g_pl.fin_dec = 0; g_pl.fin_out = 0;
     g_pl.result = 0; g_pl.err_stage = 0; g_pl.err_code = 0;
     g_pl.pos_ms = 0; g_pl.total_ms = 0;
-    g_pl.dry = 0; g_pl.gap_max_ms = 0; g_pl.dec_max_ms = 0;
+    g_pl.dry = 0; g_pl.gap_max_ms = 0; g_pl.dec_max_ms = 0; g_pl.eq_max_ms = 0;
     g_wr = g_rd = 0;
     g_ld.lo = g_ld.hi = g_ld.seek_to = 0;
     g_ld.seek_req = g_ld.ready = g_ld.eof = g_ld.err = g_ld.done = g_ld.max_ms = 0;
@@ -710,7 +756,7 @@ static void play_index(int idx, int push)
 
 int main(int argc, char **argv)
 {
-    int mode = MODE_PLAYER, frame = 0, sel = 0, top = 0, set_sel = 0;
+    int mode = MODE_PLAYER, frame = 0, sel = 0, top = 0, set_sel = 0, sel_age = 0;
     int autocycle_t = 0, load_err = 0;
 
     setup_callbacks();
@@ -754,22 +800,35 @@ int main(int argc, char **argv)
             if (playing && (pressed & PSP_CTRL_LEFT))  g_pl.seek_s += -10;
             if (playing && (pressed & PSP_CTRL_RIGHT)) g_pl.seek_s += 10;
             if (pressed & PSP_CTRL_UP) g_info = !g_info;                  /* show / hide the stats line */
-            if (pressed & PSP_CTRL_SQUARE) { ui_settings_change(&g_set, 0, 1); toast(viz_anim_names[g_set.anim], NULL); autocycle_t = 0; }
-            if (pressed & PSP_CTRL_TRIANGLE) { ui_settings_change(&g_set, 1, 1); toast(viz_themes[g_set.theme].name, NULL); }
+            if (pressed & PSP_CTRL_DOWN) {                                /* next sound preset */
+                ui_settings_change(&g_set, UI_SET_SOUND, 1);
+                toast("SOUND:", eq_names[g_set.eq]);
+            }
+            if (pressed & PSP_CTRL_SQUARE) { ui_settings_change(&g_set, UI_SET_ANIM, 1); toast(viz_anim_names[g_set.anim], NULL); autocycle_t = 0; }
+            if (pressed & PSP_CTRL_TRIANGLE) { ui_settings_change(&g_set, UI_SET_THEME, 1); toast(viz_themes[g_set.theme].name, NULL); }
             if (pressed & PSP_CTRL_CIRCLE) { g_hud = !g_hud; g_toast_t = 0; }
             if (pressed & PSP_CTRL_START) {
                 mode = MODE_LIST;
                 sel = g_cur >= 0 ? g_cur : 0;
                 top = sel - UI_LIST_ROWS / 2; if (top < 0) top = 0;
+                sel_age = 0;
             }
             if (pressed & PSP_CTRL_SELECT) mode = MODE_SETTINGS;
         } else if (mode == MODE_LIST) {
+            int prev_sel = sel;
+            if (pressed & PSP_CTRL_TRIANGLE) {                          /* jump to the song that is playing */
+                if (g_cur >= 0) sel = g_cur;
+                top = sel - UI_LIST_ROWS / 2;
+            }
             if (pressed & PSP_CTRL_UP)    sel = sel > 0 ? sel - 1 : g_ntracks - 1;
             if (pressed & PSP_CTRL_DOWN)  sel = sel < g_ntracks - 1 ? sel + 1 : 0;
             if (pressed & PSP_CTRL_LEFT)  sel = sel > UI_LIST_ROWS ? sel - UI_LIST_ROWS : 0;
             if (pressed & PSP_CTRL_RIGHT) sel = sel + UI_LIST_ROWS < g_ntracks ? sel + UI_LIST_ROWS : g_ntracks - 1;
+            if (top > g_ntracks - UI_LIST_ROWS) top = g_ntracks - UI_LIST_ROWS;
+            if (top < 0) top = 0;
             if (sel < top) top = sel;
             if (sel >= top + UI_LIST_ROWS) top = sel - UI_LIST_ROWS + 1;
+            sel_age = sel != prev_sel ? 0 : sel_age + 1;
             if (pressed & PSP_CTRL_CROSS) { play_index(sel, 1); mode = MODE_PLAYER; }
             if (pressed & (PSP_CTRL_START | PSP_CTRL_CIRCLE)) mode = MODE_PLAYER;
         } else {
@@ -779,7 +838,7 @@ int main(int argc, char **argv)
             if (pressed & PSP_CTRL_LEFT)  changed |= ui_settings_change(&g_set, set_sel, -1);
             if (pressed & (PSP_CTRL_RIGHT | PSP_CTRL_CROSS)) changed |= ui_settings_change(&g_set, set_sel, 1);
             if (changed && set_sel == UI_SETTING_CPU) apply_settings();
-            if (changed && set_sel == 2 && g_set.cover && !cover_ok && g_cur >= 0)
+            if (changed && set_sel == UI_SET_COVER && g_set.cover && !cover_ok && g_cur >= 0)
                 meta_load_cover(g_paths[g_cur], &g_meta);        /* cover switched on mid-track */
             if (pressed & (PSP_CTRL_CIRCLE | PSP_CTRL_SELECT | PSP_CTRL_START)) { settings_save(); mode = MODE_PLAYER; }
         }
@@ -840,7 +899,7 @@ int main(int argc, char **argv)
                                 "", "PRESS X TO SCAN AGAIN" };
             ui_draw_notice(&g_set, "NO MUSIC", l, 6);
         } else if (mode == MODE_LIST) {
-            ui_draw_list(&g_set, g_ntracks, sel, top, g_cur, track_name, g_source);
+            ui_draw_list(&g_set, g_ntracks, sel, top, g_cur, track_name, frame, sel_age);
         } else if (mode == MODE_SETTINGS) {
             ui_draw_settings(&g_set, set_sel);
         } else {
@@ -869,9 +928,9 @@ int main(int argc, char **argv)
             if (g_info) {                                /* what the audio pipeline is doing right now */
                 char st[96];
                 const Theme *t = &viz_themes[g_set.theme];
-                snprintf(st, sizeof st, "AHEAD %dK  CARD<=%dMS  DEC<=%dMS  GAP<=%dMS  DRY %d  BLK %d",
+                snprintf(st, sizeof st, "AHEAD %dK  CARD<=%dMS  DEC<=%dMS  EQ<=%dMS  GAP<=%dMS  DRY %d  BLK %d",
                          (int)((g_ld.hi - g_ld.lo) / 1024), g_ld.max_ms, g_pl.dec_max_ms,
-                         g_pl.gap_max_ms, g_pl.dry, g_wr - g_rd);
+                         g_pl.eq_max_ms, g_pl.gap_max_ms, g_pl.dry, g_wr - g_rd);
                 gfx_rect(0, 17, SCR_W, 11, t->bg);
                 gfx_text(6, 19, st, t->text, 1);
             }

@@ -29,6 +29,7 @@ typedef struct {
     int keepawake;
     int volume;      /* unused: volume is set with the PSP's own keys */
     int cover;       /* 0 off, 1 colour, 2 themed (palette-mapped) */
+    int eq;          /* sound preset, 0..EQ_PRESETS-1 (0 = normal) */
 } Settings;
 
 typedef struct {

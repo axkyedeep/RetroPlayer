@@ -1,9 +1,10 @@
 #include <math.h>
 #include <string.h>
 #include "viz.h"
+#include "eq.h"
 #include "cover.h"
 
-#define SETTINGS_MAGIC 0x52504C33
+#define SETTINGS_MAGIC 0x52504C34
 
 const Theme viz_themes[NUM_THEMES] = {
     { "AMBER CRT",   RGB(18,8,0),   RGB(170,70,0),   RGB(255,176,0),  RGB(255,236,150), RGB(255,190,40),  RGB(120,64,10) },
@@ -23,7 +24,7 @@ void settings_defaults(Settings *s)
     s->anim = 0; s->theme = 0; s->sens = 5; s->speed = 5;
     s->bars32 = 1; s->scanlines = 1; s->autocycle = 0;
     s->shuffle = 0; s->repeat = 1; s->cpu333 = 1; s->keepawake = 1;
-    s->volume = 100; s->cover = 1;
+    s->volume = 100; s->cover = 1; s->eq = 0;
 }
 
 static int clampi(int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi : v); }
@@ -40,6 +41,7 @@ void settings_clamp(Settings *s)
     s->cpu333 = !!s->cpu333; s->keepawake = !!s->keepawake;
     s->volume = clampi(s->volume, 0, 100);
     s->cover = clampi(s->cover, 0, 2);
+    s->eq = clampi(s->eq, 0, EQ_PRESETS - 1);
 }
 
 /* ---------------- analysis ---------------- */
