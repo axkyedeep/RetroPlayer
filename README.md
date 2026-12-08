@@ -7,7 +7,7 @@ A small MP3 player with a retro look and five switchable animations. It plays MP
 ## Build it (no programming tools needed)
 
 1. Make a free GitHub account and create a new repository.
-2. Upload everything in this folder to it, including the hidden `.github` folder. Dragging the whole folder onto the "uploading an existing file" page works.
+2. Upload everything in this folder to it, including the hidden `.github` folder. Dragging the whole folder onto the "uploading an existing file" page works. The source files (`main.c`, `eq.c`, and so on) can sit next to the Makefile or inside a `src` folder; if a file is in both places, the one next to the Makefile is used.
 3. Open the **Actions** tab, choose **Build Retro Player**, press **Run workflow**.
 4. When it finishes (a couple of minutes), open the run and download the **RetroPlayer** artifact. Unzip it to get `RetroPlayer/EBOOT.PBP`.
 
@@ -44,7 +44,7 @@ Where it looks for music, in order: `ms0:/MUSIC`, `ms0:/PSP/MUSIC`, the whole ca
 | Select | Settings |
 | Start | Library (song list) |
 
-In the library: Up/Down move, Left/Right page, **Triangle** jumps to the song that is playing, X plays, Start or Circle goes back. The library shows only song names (no folders, no `.mp3`, no leading track numbers like `03 - `); a long name scrolls when you select it. Press **Home** to quit. Volume is changed with the PSP's own volume keys.
+In the library: Up/Down move, Left/Right page, **Triangle** jumps to the song that is playing, X plays, Start or Circle goes back. The library shows only song names (no folders, no `.mp3`, no leading track numbers like `03 - `, and no download-site tags such as `(PagalWorld.com)`, `www.SongsPk.com -`, `320kbps` or `(Official Video)`); a long name scrolls when you select it. Press **Home** to quit. Volume is changed with the PSP's own volume keys.
 
 ## Customising
 
@@ -67,7 +67,7 @@ Select opens the settings; changes show live behind the menu and are saved to `s
 - **MP3 only.** The PSP's decoder handles nothing else here. Convert other formats first, for example:
   `ffmpeg -i song.flac -codec:a libmp3lame -q:a 2 song.mp3`
 - The total time shown is estimated from the bit rate, so it can be off for variable-bit-rate files (marked with `~`).
-- Library names come from the file names. Titles and artists on the player screen come from ID3v2.3 / v2.4 tags; text outside plain ASCII shows as `?`. Without a tag the file name and folder name are used.
+- Library names come from the file names. Titles and artists on the player screen come from ID3v2.3 / v2.4 tags; text outside plain ASCII shows as `?`. The same site tags are hidden there too. Without a tag the file name and folder name are used. (Only the file name shown on screen is cleaned; your files are never renamed.)
 - Cover art is read from the MP3's ID3v2 tag. Normal (baseline) JPEG covers work; progressive JPEG and PNG covers are not supported and show the vinyl record instead.
 - Volume is not controlled in the app: use the PSP's own volume keys.
 - Seeking and mono MP3 files are the parts most likely to need adjusting after a real-hardware test.

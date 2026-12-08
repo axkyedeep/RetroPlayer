@@ -1,5 +1,10 @@
 TARGET = RetroPlayer
-OBJS = src/main.o src/gfx.o src/viz.o src/ui.o src/cover.o src/meta.o src/eq.o
+
+# The source files can sit next to this Makefile or inside a folder called "src".
+# If a file exists in both places, the one next to the Makefile is used.
+VPATH = src
+INCDIR = . src
+OBJS = main.o gfx.o viz.o ui.o cover.o meta.o eq.o
 
 CFLAGS = -O2 -G0 -Wall -std=gnu99
 CXXFLAGS = $(CFLAGS) -fno-exceptions -fno-rtti
