@@ -15,7 +15,7 @@ LIBS = -lpspmp3 -lpspaudio -lpsppower -lpsputility -lpspdisplay -lpspge -lpspctr
 LDFLAGS =
 
 EXTRA_TARGETS = EBOOT.PBP
-PSP_EBOOT_TITLE = Retro Player
+PSP_EBOOT_TITLE = Music Player
 PSP_EBOOT_ICON = ICON0.PNG
 
 PSPSDK = $(shell psp-config --pspsdk-path)

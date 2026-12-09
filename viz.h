@@ -11,7 +11,7 @@
 
 typedef struct {
     const char *name;
-    uint32_t bg, c1, c2, c3, text, dim;   /* c1 = low, c2 = mid, c3 = hot */
+    uint32_t bg, c1, c2, c3, text, dim;   /* c1..c3 = accent gradient (low to high), dim = secondary text */
 } Theme;
 
 typedef struct {
@@ -21,7 +21,7 @@ typedef struct {
     int sens;        /* 1..10 */
     int speed;       /* 1..9 */
     int bars32;      /* 0 = 16 bars, 1 = 32 bars */
-    int scanlines;   /* CRT scanlines */
+    int glow;        /* soft glow behind the animation */
     int autocycle;   /* switch animation every ~20 s */
     int shuffle;
     int repeat;      /* 0 off, 1 all, 2 one */

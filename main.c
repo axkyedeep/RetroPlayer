@@ -1,4 +1,4 @@
-/* Retro Player - MP3 player with a retro visualiser for PSP (tested design target: PSP Go + custom firmware).
+/* Music Player - MP3 player with a modern visualiser for PSP (tested design target: PSP Go + custom firmware).
  * MP3 is decoded by the PSP's own hardware decoder (sceMp3). */
 #include <pspkernel.h>
 #include <pspctrl.h>
@@ -977,8 +977,8 @@ static void draw_notice_frame(const char *heading, const char **lines, int n)
 
 static void rescan_with_notice(void)
 {
-    const char *l[] = { "READING THE M2 CARD" };
-    draw_notice_frame("SCANNING...", l, 1);
+    const char *l[] = { "Reading the M2 card" };
+    draw_notice_frame("Scanning...", l, 1);
     scan_music();
     g_cur = -1;
     g_hist_n = 0;
@@ -987,7 +987,7 @@ static void rescan_with_notice(void)
 static void play_index(int idx, int push)
 {
     if (idx < 0 || idx >= g_ntracks) return;
-    if (player_start(idx, push) < 0) toast("CANNOT START PLAYBACK", NULL);
+    if (player_start(idx, push) < 0) toast("Cannot start playback", NULL);
 }
 
 int main(int argc, char **argv)
@@ -1025,7 +1025,7 @@ int main(int argc, char **argv)
             if (pressed & PSP_CTRL_CROSS) rescan_with_notice();
         } else if (mode == MODE_PLAYER) {
             if (pressed & PSP_CTRL_CROSS) {
-                if (playing) { g_pl.paused = !g_pl.paused; toast(g_pl.paused ? "PAUSED" : "PLAY", NULL); }
+                if (playing) { g_pl.paused = !g_pl.paused; toast(g_pl.paused ? "Paused" : "Playing", NULL); }
                 else play_index(g_cur >= 0 ? g_cur : 0, 0);
             }
             if (pressed & PSP_CTRL_RTRIGGER) { int n = pick_next(0); play_index(n, 1); }
@@ -1038,7 +1038,7 @@ int main(int argc, char **argv)
             if (pressed & PSP_CTRL_UP) g_info = !g_info;                  /* show / hide the stats line */
             if (pressed & PSP_CTRL_DOWN) {                                /* next sound preset */
                 ui_settings_change(&g_set, UI_SET_SOUND, 1);
-                toast("SOUND:", eq_names[g_set.eq]);
+                toast("Sound:", eq_names[g_set.eq]);
             }
             if (pressed & PSP_CTRL_SQUARE) { ui_settings_change(&g_set, UI_SET_ANIM, 1); toast(viz_anim_names[g_set.anim], NULL); autocycle_t = 0; }
             if (pressed & PSP_CTRL_TRIANGLE) { ui_settings_change(&g_set, UI_SET_THEME, 1); toast(viz_themes[g_set.theme].name, NULL); }
@@ -1091,7 +1091,7 @@ int main(int argc, char **argv)
             int res = g_pl.result, stage = g_pl.err_stage, code = g_pl.err_code;
             player_stop();
             if (res == 2) {                                      /* show why, and do not skip ahead */
-                snprintf(g_toast, sizeof g_toast, "PLAY ERROR %d: %08X", stage, (unsigned)code);
+                snprintf(g_toast, sizeof g_toast, "Play error %d: %08X", stage, (unsigned)code);
                 g_toast_t = 120;
             } else if (res == 1) {
                 int n = pick_next(1);
@@ -1117,23 +1117,22 @@ int main(int argc, char **argv)
             viz_analyze(NULL, &g_set);
         }
         viz_draw(&g_set);
-        if (g_set.scanlines) gfx_scanlines(80);
 
         /* ---- interface ---- */
         if (g_toast_t > 0) g_toast_t--;
         if (load_err < 0) {
             char code[48];
-            snprintf(code, sizeof code, "ERROR CODE 0x%08X", (unsigned)load_err);
-            const char *l[] = { "THE PSP MP3 DECODER COULD NOT BE LOADED.", code,
-                                "PRESS HOME TO EXIT." };
-            ui_draw_notice(&g_set, "DECODER ERROR", l, 3);
+            snprintf(code, sizeof code, "Error code 0x%08X", (unsigned)load_err);
+            const char *l[] = { "The PSP MP3 decoder could not be loaded.", code,
+                                "Press HOME to exit." };
+            ui_draw_notice(&g_set, "Decoder error", l, 3);
         } else if (g_ntracks == 0) {
-            const char *l[] = { "NO .MP3 FILES FOUND. LOOKED IN:",
+            const char *l[] = { "No .mp3 files found. Looked in:",
                                 "ms0:/MUSIC   ms0:/PSP/MUSIC   ms0:/   ef0:/MUSIC",
-                                "PUT MP3 FILES IN A MUSIC FOLDER ON THE M2 CARD,",
-                                "AND START THIS APP FROM THE M2 CARD (ms0:/PSP/GAME).",
-                                "", "PRESS X TO SCAN AGAIN" };
-            ui_draw_notice(&g_set, "NO MUSIC", l, 6);
+                                "Put MP3 files in a MUSIC folder on the M2 card,",
+                                "and start this app from the M2 card (ms0:/PSP/GAME).",
+                                "", "Press X to scan again" };
+            ui_draw_notice(&g_set, "No music", l, 6);
         } else if (mode == MODE_LIST) {
             ui_draw_list(&g_set, g_ntracks, sel, top, g_cur, track_name, frame, sel_age);
         } else if (mode == MODE_SETTINGS) {
@@ -1146,8 +1145,8 @@ int main(int argc, char **argv)
                 u.title = g_meta.title;
                 u.artist = g_meta.artist;
             } else {
-                snprintf(sub, sizeof sub, "%d TRACKS FROM %s", g_ntracks, g_source);
-                u.title = "PRESS X TO PLAY";
+                snprintf(sub, sizeof sub, "%d tracks from %s", g_ntracks, g_source);
+                u.title = "Press X to play";
                 u.artist = sub;
             }
             u.paused = !(player_active() && !player_finished()) || g_pl.paused;
@@ -1164,11 +1163,11 @@ int main(int argc, char **argv)
             if (g_info) {                                /* what the audio pipeline is doing right now */
                 char st[96];
                 const Theme *t = &viz_themes[g_set.theme];
-                snprintf(st, sizeof st, "AHEAD %dK  CARD<=%dMS  DEC<=%dMS  EQ<=%dMS  GAP<=%dMS  DRY %d  BLK %d",
+                snprintf(st, sizeof st, "ahead %dK  card<=%dms  dec<=%dms  eq<=%dms  gap<=%dms  dry %d  blk %d",
                          (int)((g_ld.hi - g_ld.lo) / 1024), g_ld.max_ms, g_pl.dec_max_ms,
                          g_pl.eq_max_ms, g_pl.gap_max_ms, g_pl.dry, g_wr - g_rd);
-                gfx_rect(0, 17, SCR_W, 11, t->bg);
-                gfx_text(6, 19, st, t->text, 1);
+                gfx_rrect(8, 32, gfx_text_w(st, FONT_S) + 16, 18, 9, t->bg, t->bg, 220);
+                gfx_text(16, 33, st, t->text, FONT_S);
             }
         }
 

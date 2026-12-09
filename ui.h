@@ -9,7 +9,7 @@
 /* items of the settings screen, in the order they appear */
 enum {
     UI_SET_ANIM, UI_SET_THEME, UI_SET_SOUND, UI_SET_COVER, UI_SET_SENS, UI_SET_SPEED, UI_SET_BARS,
-    UI_SET_SCAN, UI_SET_AUTO, UI_SET_SHUF, UI_SET_REP, UI_SET_CPU, UI_SET_AWAKE,
+    UI_SET_GLOW, UI_SET_AUTO, UI_SET_SHUF, UI_SET_REP, UI_SET_CPU, UI_SET_AWAKE,
     UI_SETTING_COUNT
 };
 #define UI_SETTING_CPU UI_SET_CPU  /* index of the CPU speed item */

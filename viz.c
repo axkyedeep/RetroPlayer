@@ -4,17 +4,18 @@
 #include "eq.h"
 #include "cover.h"
 
-#define SETTINGS_MAGIC 0x52504C34
+#define SETTINGS_MAGIC 0x52504C35
 
 const Theme viz_themes[NUM_THEMES] = {
-    { "AMBER CRT",   RGB(18,8,0),   RGB(170,70,0),   RGB(255,176,0),  RGB(255,236,150), RGB(255,190,40),  RGB(120,64,10) },
-    { "GREEN PHOSPHOR", RGB(0,14,4), RGB(0,120,45),  RGB(40,255,90),  RGB(200,255,210), RGB(60,255,110),  RGB(20,105,48) },
-    { "SYNTHWAVE",   RGB(14,4,30),  RGB(120,40,220), RGB(255,50,170), RGB(70,230,255),  RGB(255,130,215), RGB(105,55,150) },
-    { "ICE",         RGB(2,8,20),   RGB(20,80,200),  RGB(60,190,255), RGB(235,250,255), RGB(150,220,255), RGB(45,95,145) },
-    { "GAME BOY",    RGB(15,56,15), RGB(48,98,48),   RGB(139,172,15), RGB(190,218,90),  RGB(155,188,15),  RGB(48,98,48) },
+    /* name        background        accent low         accent mid         accent high        text               secondary text */
+    { "Midnight", RGB(9,10,22),    RGB(88,101,242),   RGB(155,92,246),   RGB(240,98,190),   RGB(240,242,255),  RGB(128,134,170) },
+    { "Ocean",    RGB(5,14,26),    RGB(16,120,210),   RGB(36,190,238),   RGB(150,240,255),  RGB(232,246,255),  RGB(110,145,172) },
+    { "Sunset",   RGB(22,9,14),    RGB(232,72,110),   RGB(251,127,78),   RGB(255,208,120),  RGB(255,240,232),  RGB(172,126,126) },
+    { "Emerald",  RGB(5,18,15),    RGB(16,150,110),   RGB(45,212,170),   RGB(190,250,120),  RGB(232,255,246),  RGB(110,160,145) },
+    { "Graphite", RGB(12,12,14),   RGB(110,118,130),  RGB(170,178,190),  RGB(255,255,255),  RGB(245,245,247),  RGB(125,128,138) },
 };
 
-const char *viz_anim_names[NUM_ANIMS] = { "SPECTRUM", "SCOPE", "STARFIELD", "PLASMA", "SYNTHWAVE" };
+const char *viz_anim_names[NUM_ANIMS] = { "Bars", "Wave", "Cosmos", "Aurora", "Radial" };
 
 VizState viz;
 
@@ -22,7 +23,7 @@ void settings_defaults(Settings *s)
 {
     s->magic = SETTINGS_MAGIC;
     s->anim = 0; s->theme = 0; s->sens = 5; s->speed = 5;
-    s->bars32 = 1; s->scanlines = 1; s->autocycle = 0;
+    s->bars32 = 1; s->glow = 1; s->autocycle = 0;
     s->shuffle = 0; s->repeat = 1; s->cpu333 = 1; s->keepawake = 1;
     s->volume = 100; s->cover = 1; s->eq = 0;
 }
@@ -36,7 +37,7 @@ void settings_clamp(Settings *s)
     s->theme = clampi(s->theme, 0, NUM_THEMES - 1);
     s->sens = clampi(s->sens, 1, 10);
     s->speed = clampi(s->speed, 1, 9);
-    s->bars32 = !!s->bars32; s->scanlines = !!s->scanlines; s->autocycle = !!s->autocycle;
+    s->bars32 = !!s->bars32; s->glow = !!s->glow; s->autocycle = !!s->autocycle;
     s->shuffle = !!s->shuffle; s->repeat = clampi(s->repeat, 0, 2);
     s->cpu333 = !!s->cpu333; s->keepawake = !!s->keepawake;
     s->volume = clampi(s->volume, 0, 100);
@@ -177,7 +178,7 @@ void viz_analyze(const int16_t *mono, const Settings *s)
 
 /* ---------------- animations ---------------- */
 
-static uint32_t canvas[BUF_STRIDE * SCR_H];   /* persistent, so trails can fade */
+static uint32_t canvas[BUF_STRIDE * SCR_H];   /* the animation is drawn here, then copied to the screen */
 static float tm;                               /* animation clock */
 
 static uint32_t grad(const Theme *t, float x)
@@ -187,50 +188,84 @@ static uint32_t grad(const Theme *t, float x)
     return gfx_mix(t->c2, t->c3, (int)((x - 0.5f) * 512.0f));
 }
 
-static void anim_spectrum(const Theme *t, const Settings *s)
+/* smooth dark gradient with a breath of accent colour at the bottom that follows the bass */
+static void backdrop(const Theme *t)
 {
-    const int nseg = 22, base = 206;
+    gfx_vgrad(0, 0, SCR_W, SCR_H, t->bg, gfx_mix(t->bg, t->c1, 34 + (int)(viz.bass * 34.0f)));
+}
+
+/* ---- Bars: rounded gradient bars with soft glow, mirrored reflection and floating peak caps ---- */
+
+/* one bar rising from `base`: h rows tall, rounded top, colour follows the height */
+static void draw_bar(const Theme *t, int x, int base, int w, int h, int maxh)
+{
+    float rf = w * 0.5f;
+    for (int k = 0; k < h; k++) {
+        int y = base - 1 - k, top = h - 1 - k;
+        uint32_t c = grad(t, (float)k / (float)maxh);
+        if (top < rf) {                                          /* inside the rounded cap */
+            float dy = rf - (top + 0.5f), hw = sqrtf(rf * rf - dy * dy), left = rf - hw;
+            int li = (int)left, a = (int)((1.0f - (left - li)) * 256.0f);
+            gfx_blend_px(x + li, y, c, a);
+            gfx_blend_px(x + w - 1 - li, y, c, a);
+            if (w - 2 * (li + 1) > 0) gfx_rect(x + li + 1, y, w - 2 * (li + 1), 1, c);
+        } else {
+            gfx_rect(x, y, w, 1, c);
+        }
+    }
+}
+
+static void anim_bars(const Theme *t, const Settings *s)
+{
+    const int base = 178, maxh = 134;
     int nb = s->bars32 ? 32 : 16;
-    int x0 = s->cover ? 168 : 16, total = s->cover ? 296 : 448;
-    int slot = total / nb, bw = slot - (nb == 32 ? 3 : 5);
-    gfx_clear(t->bg);
-    gfx_hline(x0 - 4, 468, base + 1, t->dim);
+    int x0 = s->cover ? 172 : 24, total = s->cover ? 284 : 432;
+    int slot = total / nb, bw = slot * 2 / 3;
+    x0 += (total - slot * nb) / 2 + (slot - bw) / 2;
+    backdrop(t);
     for (int i = 0; i < nb; i++) {
         int x = x0 + i * slot;
-        int lit = (int)(viz.bands[i] * nseg + 0.5f);
-        for (int k = 0; k < lit; k++) {
-            uint32_t c = grad(t, (float)k / (nseg - 1));
-            gfx_rect(x, base - (k + 1) * 8 + 2, bw, 6, c);
-            gfx_rect(x, base + 5 + k * 4, bw, 3, gfx_mix(t->bg, c, 55));   /* reflection */
+        int h = 3 + (int)(viz.bands[i] * (maxh - 3));
+        if (s->glow) {
+            uint32_t g = grad(t, viz.bands[i]);
+            gfx_rrect(x - 5, base - h - 5, bw + 10, h + 10, 8, g, g, 16 + (int)(viz.beat * 10.0f));
+            int rh = h / 3 < 44 ? h / 3 : 44;                      /* reflection, fading out downwards */
+            for (int k = 0; k < rh; k++)
+                gfx_blend_rect(x, base + 1 + k, bw, 1, grad(t, (float)(h - 1 - k * 3 > 0 ? h - 1 - k * 3 : 0) / maxh),
+                               70 * (rh - k) * (rh - k) / (rh * rh));
         }
-        int pk = (int)(viz.peaks[i] * nseg + 0.5f);
-        if (pk > lit && pk > 0) gfx_rect(x, base - pk * 8 + 2, bw, 3, t->text);
+        draw_bar(t, x, base, bw, h, maxh);
+        int ph = 3 + (int)(viz.peaks[i] * (maxh - 3));
+        if (ph > h + 5) gfx_rrect(x, base - ph - 4, bw, 3, 1, t->text, t->text, 215);
     }
 }
 
-static void anim_scope(const Theme *t, const Settings *s)
+/* ---- Wave: a smooth glowing line ---- */
+
+static void anim_wave(const Theme *t, const Settings *s)
 {
-    float amp = 60.0f * (0.55f + s->sens * 0.15f);
-    gfx_fade(150);
-    uint32_t gc = gfx_mix(t->bg, t->dim, 70);
-    for (int x = 0; x <= SCR_W; x += 40) gfx_rect(x < SCR_W ? x : SCR_W - 1, 0, 1, SCR_H, gc);
-    for (int y = 16; y < SCR_H; y += 40) gfx_hline(0, SCR_W - 1, y, gc);
-    gfx_hline(0, SCR_W - 1, 136, gfx_mix(t->bg, t->dim, 130));
-    int px = 0, py = 136;
+    float px[128], py[128];
+    const float cy = 106.0f, amp = 40.0f + s->sens * 5.0f;
+    backdrop(t);
     for (int i = 0; i < 128; i++) {
-        int x = i * (SCR_W - 1) / 127;
-        int y = 136 - (int)(viz.wave[i] / 32768.0f * amp * 2.0f);
-        y = y < 4 ? 4 : (y > SCR_H - 5 ? SCR_H - 5 : y);
-        if (i) {
-            gfx_line(px, py - 1, x, y - 1, t->c1);
-            gfx_line(px, py + 1, x, y + 1, t->c1);
-            gfx_line(px, py, x, y, gfx_mix(t->c2, t->c3, (int)(viz.level * 256)));
-        }
-        px = x; py = y;
+        px[i] = 10.0f + i * (SCR_W - 20) / 127.0f;
+        float y = cy - viz.wave[i] / 32768.0f * amp * 1.6f;
+        py[i] = y < 36.0f ? 36.0f : (y > 176.0f ? 176.0f : y);
+    }
+    for (int i = 1; i < 127; i++) py[i] = (py[i - 1] + 2.0f * py[i] + py[i + 1]) * 0.25f;   /* smooth */
+    static const float wd[3] = { 12.0f, 6.0f, 3.0f };
+    static const int al[3] = { 18, 52, 256 };
+    for (int pass = 0; pass < 3; pass++) {
+        if (pass < 2 && !s->glow) continue;
+        for (int i = 1; i < 128; i++)
+            gfx_line_aa(px[i - 1], py[i - 1], px[i], py[i], wd[pass],
+                        grad(t, 0.2f + 0.55f * i / 127.0f + 0.25f * viz.level), al[pass]);
     }
 }
 
-#define NSTARS 220
+/* ---- Cosmos: soft glowing particles flying towards you ---- */
+
+#define NSTARS 150
 static float sx[NSTARS], sy[NSTARS], sz[NSTARS];
 static int stars_ready;
 
@@ -241,31 +276,97 @@ static void star_respawn(int i, int far_only)
     sz[i] = far_only ? 1.0f : 0.05f + frand() * 0.95f;
 }
 
-static void anim_stars(const Theme *t, const Settings *s)
+static void anim_cosmos(const Theme *t, const Settings *s)
 {
     float spd = s->speed * 0.22f;
     if (!stars_ready) { for (int i = 0; i < NSTARS; i++) star_respawn(i, 0); stars_ready = 1; }
-    gfx_fade(175);
+    backdrop(t);
+    if (s->glow) {                                                /* a soft pulse in the middle */
+        int a = 6 + (int)(viz.beat * 12.0f + viz.bass * 5.0f);
+        gfx_circle(240, 106, 96.0f + viz.beat * 18.0f, t->c1, a);
+        gfx_circle(240, 106, 48.0f + viz.beat * 10.0f, t->c1, a);
+    }
     float v = (0.004f + 0.030f * viz.level + 0.045f * viz.beat) * spd;
     for (int i = 0; i < NSTARS; i++) {
         float oz = sz[i];
         sz[i] -= v * (0.4f + oz);
         if (sz[i] < 0.03f) { star_respawn(i, 1); continue; }
-        int ox = 240 + (int)(sx[i] / oz * 150.0f),    oy = 136 + (int)(sy[i] / oz * 150.0f);
-        int nx = 240 + (int)(sx[i] / sz[i] * 150.0f), ny = 136 + (int)(sy[i] / sz[i] * 150.0f);
+        float ox = 240.0f + sx[i] / oz * 150.0f,    oy = 106.0f + sy[i] / oz * 150.0f;
+        float nx = 240.0f + sx[i] / sz[i] * 150.0f, ny = 106.0f + sy[i] / sz[i] * 150.0f;
         if (nx < 0 || nx >= SCR_W || ny < 0 || ny >= SCR_H) { star_respawn(i, 1); continue; }
         uint32_t c = grad(t, 1.0f - sz[i]);
-        if (oz > 0.995f) { gfx_px(nx, ny, c); continue; }    /* just spawned: no streak */
-        gfx_line(ox, oy, nx, ny, c);
-        if (sz[i] < 0.35f) gfx_rect(nx, ny, 2, 2, t->c3);
+        if (oz > 0.995f) { gfx_blend_px((int)nx, (int)ny, c, 140); continue; }   /* just spawned: no streak */
+        if (sz[i] > 0.45f) { gfx_blend_px((int)nx, (int)ny, c, 120 + (int)((1.0f - sz[i]) * 300.0f)); continue; }
+        gfx_line_aa(ox, oy, nx, ny, 1.0f, c, 110);
+        float r = 1.0f + (0.45f - sz[i]) * 4.0f;
+        if (s->glow) gfx_circle(nx, ny, r * 2.4f, c, 22);
+        gfx_circle(nx, ny, r, sz[i] < 0.2f ? t->text : c, 255);
     }
 }
 
-static uint8_t sin_t[256];
-static uint32_t pal[256];
-static int pal_theme = -1;
+/* ---- Aurora: layered, softly fading waves ---- */
 
-/* bg -> c1 -> c2 -> c3 ramp, u = 0..255 */
+static void anim_aurora(const Theme *t, const Settings *s)
+{
+    enum { THICK = 48, LAYERS = 3 };
+    static int fall[THICK], ytop[SCR_W];
+    (void)s;
+    if (!fall[0]) for (int k = 0; k < THICK; k++) { int d = THICK - k; fall[k] = 256 * d * d / (THICK * THICK); }
+    backdrop(t);
+    float amp0 = 8.0f + viz.level * 22.0f + viz.bass * 16.0f + viz.beat * 6.0f;
+    for (int L = 0; L < LAYERS; L++) {
+        float ph = tm * 0.030f * (1.0f + 0.35f * L) + L * 1.7f;
+        float base = 84.0f + L * 24.0f;
+        uint32_t col = grad(t, 0.12f + L * 0.38f);
+        int a0 = 64 + L * 20, lo = SCR_H, hi = 0;
+        for (int x = 0; x < SCR_W; x++) {
+            float u = x * (1.0f / SCR_W);
+            float y = base + amp0 * sinf(u * (5.0f + L * 1.6f) + ph) + amp0 * 0.5f * sinf(u * (11.0f + L * 2.3f) - ph * 1.4f);
+            ytop[x] = (int)y;
+            if (ytop[x] < lo) lo = ytop[x];
+            if (ytop[x] > hi) hi = ytop[x];
+        }
+        if (lo < 0) lo = 0;
+        for (int y = lo; y < hi + THICK && y < SCR_H; y++) {      /* row by row: friendly to the memory cache */
+            for (int x = 0; x < SCR_W; x++) {
+                int k = y - ytop[x];
+                if ((unsigned)k < THICK) gfx_blend_px(x, y, col, a0 * fall[k] >> 8);
+            }
+        }
+    }
+}
+
+/* ---- Radial: a ring of bars around a pulsing centre ---- */
+
+static void anim_radial(const Theme *t, const Settings *s)
+{
+    int nb = s->bars32 ? 32 : 16;
+    float cx = s->cover ? 326.0f : 240.0f, cy = 100.0f;
+    float r0 = 30.0f + viz.bass * 6.0f + viz.beat * 4.0f, spin = tm * 0.004f;
+    backdrop(t);
+    if (s->glow) {
+        gfx_circle(cx, cy, r0 + 40.0f, t->c1, 9 + (int)(viz.beat * 14.0f));
+        gfx_circle(cx, cy, r0 + 18.0f, t->c1, 11 + (int)(viz.beat * 14.0f));
+    }
+    gfx_circle(cx, cy, r0 - 8.0f, t->c2, 34 + (int)(viz.beat * 90.0f));
+    gfx_ring(cx, cy, r0 - 8.0f, 1.6f, t->c3, 190);
+    for (int i = 0; i < 2 * nb; i++) {
+        int b = i < nb ? i : 2 * nb - 1 - i;
+        float v = viz.bands[b], len = 3.0f + v * 50.0f;
+        float an = -1.5707963f + spin + (i + 0.5f) * 6.2831853f / (2 * nb), ca = cosf(an), sa = sinf(an);
+        uint32_t c = grad(t, 0.5f * b / (nb - 1) + 0.5f * v);
+        gfx_line_aa(cx + ca * r0, cy + sa * r0, cx + ca * (r0 + len), cy + sa * (r0 + len), nb == 32 ? 2.3f : 3.6f, c, 256);
+        float pk = 3.0f + viz.peaks[b] * 50.0f;
+        if (pk > len + 3.0f) gfx_circle(cx + ca * (r0 + pk + 3.0f), cy + sa * (r0 + pk + 3.0f), 1.3f, t->text, 210);
+    }
+}
+
+/* ---------------- album cover tile ---------------- */
+
+static uint32_t cover_pal[256];
+static int cover_pal_theme = -1;
+
+/* bg -> c1 -> c2 -> c3 ramp, u = 0..255 (themed cover mode) */
 static uint32_t ramp(const Theme *t, int u)
 {
     if (u < 85)  return gfx_mix(t->bg, t->c1, u * 3);
@@ -273,132 +374,74 @@ static uint32_t ramp(const Theme *t, int u)
     return gfx_mix(t->c2, t->c3, (u - 170) * 3);
 }
 
-static void plasma_prepare(const Theme *t, int theme)
+/* no cover in the file: a gradient tile with a music note */
+static void draw_placeholder(const Theme *t, int x, int y, int size)
 {
-    if (sin_t[64] == 0)
-        for (int i = 0; i < 256; i++) sin_t[i] = (uint8_t)(42.5f + 42.5f * sinf(i * 6.2831853f / 256.0f));
-    if (pal_theme == theme) return;
-    for (int i = 0; i < 256; i++) {
-        int u = i < 128 ? i * 2 : (255 - i) * 2;          /* triangle 0..255 */
-        pal[i] = ramp(t, u);
+    for (int j = 0; j < size; j++) {
+        uint32_t *row = gfx_fb + (y + j) * BUF_STRIDE + x;
+        for (int i = 0; i < size; i++) row[i] = gfx_mix(t->c1, t->c3, (i + (size - j)) * 256 / (2 * size));
     }
-    pal_theme = theme;
-}
-
-static void anim_plasma(const Theme *t, const Settings *s)
-{
-    plasma_prepare(t, s->theme);
-    int ph = (int)(tm * 14.0f);
-    int shift = (int)(viz.level * 50.0f + viz.beat * 45.0f);
-    for (int cy = 0; cy < 68; cy++) {
-        for (int cx = 0; cx < 120; cx++) {
-            int dx = cx - 60, dy = cy - 34;
-            int sum = sin_t[(cx * 6 + ph) & 255] + sin_t[(cy * 8 - ph) & 255]
-                    + sin_t[((cx + cy) * 4 + ph * 2) & 255]
-                    + sin_t[(((dx * dx + dy * dy) >> 4) + ph) & 255];
-            uint32_t c = pal[((sum * 3) / 2 + shift + (ph >> 1)) & 255];
-            uint32_t *p = canvas + cy * 4 * BUF_STRIDE + cx * 4;
-            for (int r = 0; r < 4; r++, p += BUF_STRIDE) { p[0] = c; p[1] = c; p[2] = c; p[3] = c; }
-        }
-    }
-}
-
-static void anim_synthwave(const Theme *t, const Settings *s)
-{
-    const int hz = 118;
-    int nb = s->bars32 ? 32 : 16;
-    gfx_clear(t->bg);
-    for (int y = 0; y < hz; y++) gfx_rect(0, y, SCR_W, 1, gfx_mix(t->bg, t->c1, y * 190 / hz));
-
-    int R = 46 + (int)(viz.bass * 18.0f + viz.beat * 6.0f), cy = hz - 14;     /* sun */
-    for (int y = cy - R; y < hz; y++) {
-        int dy = y - cy, w2 = R * R - dy * dy;
-        if (w2 <= 0) continue;
-        int w = (int)sqrtf((float)w2);
-        if (dy > -R / 4) {                                       /* slits grow downwards */
-            int k = dy + R / 4, gap = k / 14 + 1;
-            if (((y + (int)tm) % 10) < gap) continue;
-        }
-        gfx_hline(240 - w, 240 + w, y, gfx_mix(t->c3, t->c2, (y - (cy - R)) * 256 / (2 * R)));
-    }
-
-    int slot = SCR_W / nb;                                        /* spectrum skyline */
-    uint32_t sky = gfx_mix(t->bg, t->c1, 70);
-    for (int i = 0; i < nb; i++) {
-        int h = (int)(viz.bands[i] * 36.0f) + 2;
-        gfx_rect(i * slot, hz - h, slot - 1, h, sky);
-        gfx_rect(i * slot, hz - h, slot - 1, 2, t->c3);
-    }
-    gfx_hline(0, SCR_W - 1, hz, t->c3);
-
-    float frac = tm * 0.12f; frac -= floorf(frac);
-    int bflash = (int)(viz.beat * 130.0f);
-    for (int i = 0; i < 12; i++) {                                /* floor: horizontals */
-        float tt = (i + frac) / 12.0f;
-        int y = hz + 2 + (int)((SCR_H - hz) * tt * tt);
-        gfx_hline(0, SCR_W - 1, y, gfx_mix(gfx_mix(t->bg, t->c2, 70 + (int)(tt * 180)), t->c3, bflash));
-    }
-    for (int j = -12; j <= 12; j++)                               /* floor: verticals */
-        gfx_line(240 + j * 5, hz + 1, 240 + j * 62, SCR_H - 1, gfx_mix(gfx_mix(t->bg, t->c1, 200), t->c3, bflash));
-}
-
-
-/* ---------------- album cover tile ---------------- */
-
-static uint32_t cover_pal[256];
-static int cover_pal_theme = -1;
-
-static void draw_vinyl(const Theme *t, int cx, int cy)
-{
-    uint32_t a = gfx_mix(t->bg, t->c1, 40), b = gfx_mix(t->bg, t->c1, 85);
-    gfx_disc(cx, cy, 62, a);
-    for (int r = 58; r > 24; r -= 6) { gfx_disc(cx, cy, r, b); gfx_disc(cx, cy, r - 3, a); }
-    float an = tm * 0.35f;
-    gfx_line(cx + (int)(cosf(an) * 26), cy + (int)(sinf(an) * 26), cx + (int)(cosf(an) * 58), cy + (int)(sinf(an) * 58), gfx_mix(t->c2, t->c3, 128));
-    gfx_disc(cx, cy, 22, t->c2);
-    gfx_disc(cx, cy, 15, gfx_mix(t->c2, t->c3, 100));
-    gfx_disc(cx, cy, 4, t->bg);
+    float cx = x + size * 0.5f, cy = y + size * 0.5f;
+    uint32_t w = RGB(255, 255, 255);
+    gfx_line_aa(cx - 11.5f, cy + 20.0f, cx - 11.5f, cy - 24.0f, 4.0f, w, 235);
+    gfx_line_aa(cx + 24.5f, cy + 12.0f, cx + 24.5f, cy - 32.0f, 4.0f, w, 235);
+    gfx_line_aa(cx - 13.5f, cy - 24.0f, cx + 26.5f, cy - 32.0f, 8.0f, w, 235);
+    gfx_circle(cx - 20.0f, cy + 24.0f, 9.5f, w, 240);
+    gfx_circle(cx + 16.0f, cy + 16.0f, 9.5f, w, 240);
 }
 
 static void draw_cover_tile(const Theme *t, const Settings *s)
 {
-    const int x = 16, size = 128;
-    int y = 44 - (int)(viz.beat * 4.0f);                      /* hops on the beat */
-    uint32_t fc = gfx_mix(t->c2, t->c3, (int)(viz.beat * 256.0f));
-    gfx_rect(x - 4, y - 4, size + 8, size + 8, fc);
-    gfx_rect(x - 2, y - 2, size + 4, size + 4, t->bg);
-    if (!cover_ok) { draw_vinyl(t, x + size / 2, y + size / 2); return; }
-    if (s->cover == 2 && cover_pal_theme != s->theme) {
-        for (int i = 0; i < 256; i++) cover_pal[i] = ramp(t, i);
-        cover_pal_theme = s->theme;
-    }
-    for (int cy = 0; cy < COVER_H; cy++) {
-        uint32_t *d0 = gfx_fb + (y + cy * 2) * BUF_STRIDE + x, *d1 = d0 + BUF_STRIDE;
-        for (int cx = 0; cx < COVER_W; cx++) {
-            uint32_t c = s->cover == 2 ? cover_pal[cover_lum[cy * COVER_W + cx]] : cover_px[cy * COVER_W + cx];
-            d0[cx * 2] = d0[cx * 2 + 1] = d1[cx * 2] = d1[cx * 2 + 1] = c;
+    enum { R = 12 };
+    const int x = 20, y = 38, size = 128;
+    static uint32_t saved[4][R * R];
+    const uint32_t black = RGB(0, 0, 0);
+    gfx_rrect(x - 5, y + 3, size + 10, size + 10, 16, black, black, 70);          /* soft shadow */
+    if (viz.beat > 0.05f) gfx_rrect(x - 4, y - 4, size + 8, size + 8, R + 4, t->c2, t->c3, (int)(viz.beat * 120.0f));
+    const int cxs[4] = { x, x + size - R, x, x + size - R }, cys[4] = { y, y, y + size - R, y + size - R };
+    for (int k = 0; k < 4; k++)
+        for (int j = 0; j < R; j++) memcpy(&saved[k][j * R], gfx_fb + (cys[k] + j) * BUF_STRIDE + cxs[k], R * sizeof(uint32_t));
+
+    if (!cover_ok) {
+        draw_placeholder(t, x, y, size);
+    } else {
+        if (s->cover == 2 && cover_pal_theme != s->theme) {
+            for (int i = 0; i < 256; i++) cover_pal[i] = ramp(t, i);
+            cover_pal_theme = s->theme;
+        }
+        for (int cy = 0; cy < COVER_H; cy++) {
+            uint32_t *d0 = gfx_fb + (y + cy * 2) * BUF_STRIDE + x, *d1 = d0 + BUF_STRIDE;
+            for (int cx = 0; cx < COVER_W; cx++) {
+                uint32_t c = s->cover == 2 ? cover_pal[cover_lum[cy * COVER_W + cx]] : cover_px[cy * COVER_W + cx];
+                d0[cx * 2] = d0[cx * 2 + 1] = d1[cx * 2] = d1[cx * 2 + 1] = c;
+            }
         }
     }
+    for (int k = 0; k < 4; k++)                                   /* round the corners */
+        for (int j = 0; j < R; j++)
+            for (int i = 0; i < R; i++) {
+                int ci = (k & 1) ? R - 1 - i : i, cj = (k & 2) ? R - 1 - j : j;     /* distance from the tile corner */
+                float dx = R - (ci + 0.5f), dy = R - (cj + 0.5f);
+                float cov = (float)R - sqrtf(dx * dx + dy * dy) + 0.5f;
+                if (cov >= 1.0f) continue;
+                uint32_t *p = gfx_fb + (cys[k] + j) * BUF_STRIDE + cxs[k] + i;
+                *p = gfx_mix(saved[k][j * R + i], *p, cov <= 0.0f ? 0 : (int)(cov * 256.0f));
+            }
 }
 
 void viz_draw(const Settings *s)
 {
-    static int last_anim = -1, last_theme = -1;
     const Theme *t = &viz_themes[s->theme];
     uint32_t *real = gfx_fb;
 
     tm += s->speed * 0.2f * (0.6f + viz.level * 1.6f);
     gfx_fb = canvas;
-    if (s->anim != last_anim || s->theme != last_theme) {
-        gfx_clear(t->bg);
-        last_anim = s->anim; last_theme = s->theme;
-    }
     switch (s->anim) {
-    case 0: anim_spectrum(t, s);  break;
-    case 1: anim_scope(t, s);     break;
-    case 2: anim_stars(t, s);     break;
-    case 3: anim_plasma(t, s);    break;
-    default: anim_synthwave(t, s); break;
+    case 0: anim_bars(t, s);    break;
+    case 1: anim_wave(t, s);    break;
+    case 2: anim_cosmos(t, s);  break;
+    case 3: anim_aurora(t, s);  break;
+    default: anim_radial(t, s); break;
     }
     gfx_fb = real;
     memcpy(real, canvas, sizeof canvas);

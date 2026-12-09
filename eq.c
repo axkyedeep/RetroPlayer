@@ -8,17 +8,17 @@
 #define BAND_FREQ { 120.0, 250.0, 1000.0, 3500.0, 9000.0 }
 
 #define EQ_LIST(X) \
-    X("NORMAL",      0,  0,  0,  0,  0) \
-    X("BASS BOOST",  8,  3,  0,  0,  0) \
-    X("BASS MAX",   12,  5,  0, -1,  0) \
-    X("HIP HOP",     7,  3, -1,  2,  3) \
-    X("DANCE",       7,  1, -2,  2,  5) \
-    X("ROCK",        5,  2, -2,  3,  4) \
-    X("POP",        -1,  2,  3,  3,  0) \
-    X("JAZZ",        4,  2, -1,  2,  3) \
-    X("CLASSICAL",   2,  0,  0,  1,  3) \
-    X("VOCAL",      -3, -1,  3,  4,  1) \
-    X("TREBLE",      0,  0,  0,  4,  8)
+    X("Normal",      0,  0,  0,  0,  0) \
+    X("Bass Boost",  8,  3,  0,  0,  0) \
+    X("Bass Max",   12,  5,  0, -1,  0) \
+    X("Hip Hop",     7,  3, -1,  2,  3) \
+    X("Dance",       7,  1, -2,  2,  5) \
+    X("Rock",        5,  2, -2,  3,  4) \
+    X("Pop",        -1,  2,  3,  3,  0) \
+    X("Jazz",        4,  2, -1,  2,  3) \
+    X("Classical",   2,  0,  0,  1,  3) \
+    X("Vocal",      -3, -1,  3,  4,  1) \
+    X("Treble",      0,  0,  0,  4,  8)
 
 #define X_NAME(n, a, b, c, d, e) n,
 #define X_GAIN(n, a, b, c, d, e) { a, b, c, d, e },
