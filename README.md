@@ -8,7 +8,7 @@ A small MP3 player with a clean, modern look: a smooth font, rounded cards, five
 
 1. Make a free GitHub account and create a new repository.
 2. Upload everything in this folder to it, including the hidden `.github` folder. Dragging the whole folder onto the "uploading an existing file" page works. The source files (`main.c`, `eq.c`, and so on) can sit next to the Makefile or inside a `src` folder; if a file is in both places, the one next to the Makefile is used.
-3. Open the **Actions** tab, choose **Build Retro Player**, press **Run workflow**.
+3. Open the **Actions** tab, choose **Build Music Player** (older copies of this project call it "Build Retro Player"), press **Run workflow**.
 4. When it finishes (a couple of minutes), open the run and download the **RetroPlayer** artifact. Unzip it to get `RetroPlayer/EBOOT.PBP`.
 
 Or, with Docker installed, from this folder:
@@ -50,7 +50,7 @@ In the library: Up/Down move, Left/Right page, **Triangle** jumps to the song th
 
 Select opens the settings; changes show live behind the menu and are saved to `settings.cfg` next to the EBOOT.
 
-- **Animation:** Bars, Wave, Cosmos, Aurora, Radial
+- **Animation:** Bars, Prism (a beam of light through a glass prism; the rainbow spreads wider and throws sparks on every beat), Cosmos, Aurora, Radial
 - **Sound:** Normal, Bass Boost, Bass Max, Hip Hop, Dance, Rock, Pop, Jazz, Classical, Vocal, Treble. This is a 5-band equaliser; the active preset is shown at the bottom of the player screen (a coloured tag such as `Jazz`). Presets lower the overall level a little to avoid distortion, so raise the PSP volume if needed. Press **Down** on the player screen to cycle presets without opening the menu
 - **Colour theme:** Midnight, Ocean, Sunset, Emerald, Graphite
 - **Cover art:** Off, Colour (the real picture) or Themed (the picture recoloured in the theme's colours). The cover sits in a rounded tile that glows on the beat; songs without a usable cover show a gradient tile with a music note

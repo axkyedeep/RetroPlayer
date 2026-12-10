@@ -15,7 +15,7 @@ const Theme viz_themes[NUM_THEMES] = {
     { "Graphite", RGB(12,12,14),   RGB(110,118,130),  RGB(170,178,190),  RGB(255,255,255),  RGB(245,245,247),  RGB(125,128,138) },
 };
 
-const char *viz_anim_names[NUM_ANIMS] = { "Bars", "Wave", "Cosmos", "Aurora", "Radial" };
+const char *viz_anim_names[NUM_ANIMS] = { "Bars", "Prism", "Cosmos", "Aurora", "Radial" };
 
 VizState viz;
 
@@ -240,27 +240,126 @@ static void anim_bars(const Theme *t, const Settings *s)
     }
 }
 
-/* ---- Wave: a smooth glowing line ---- */
+/* ---- Prism: a white beam enters a glass prism and fans out into a rainbow that spreads wider on every beat ---- */
 
-static void anim_wave(const Theme *t, const Settings *s)
+static uint32_t rainbow[64];                  /* red ... violet */
+static int rainbow_ready;
+#define NSPARK 32
+static float sp_d[NSPARK], sp_f[NSPARK], sp_v[NSPARK];
+static unsigned char sp_on[NSPARK];
+
+static void rainbow_init(void)
 {
-    float px[128], py[128];
-    const float cy = 106.0f, amp = 40.0f + s->sens * 5.0f;
+    static const uint32_t stops[7] = { RGB(255, 56, 56), RGB(255, 150, 40), RGB(255, 228, 70), RGB(70, 230, 110),
+                                       RGB(40, 200, 255), RGB(70, 110, 255), RGB(165, 90, 255) };
+    for (int i = 0; i < 64; i++) {
+        float u = i * 6.0f / 63.0f;
+        int k = (int)u;
+        if (k > 5) k = 5;
+        rainbow[i] = gfx_mix(stops[k], stops[k + 1], (int)((u - k) * 256.0f));
+    }
+    rainbow_ready = 1;
+}
+
+static float band_at(float f, int nb)                      /* spectrum value for a colour: red = bass ... violet = treble */
+{
+    float x = clampf(f, 0.0f, 1.0f) * (nb - 1);
+    int i = (int)x;
+    int j = i + 1 < nb ? i + 1 : i;
+    float fr = x - i;
+    return viz.bands[i] * (1.0f - fr) + viz.bands[j] * fr;
+}
+
+static void anim_prism(const Theme *t, const Settings *s)
+{
+    static float flare, prev_beat;
+    const int nb = s->bars32 ? 32 : 16;
+    const float cx = s->cover ? 276.0f : 206.0f, cy = 104.0f, R = 52.0f;
+    const uint32_t white = t->text;
+    if (!rainbow_ready) rainbow_init();
+    if (viz.beat > flare) flare = viz.beat; else flare *= 0.92f;           /* the flash lingers a little */
+    float lev = viz.level, strength = clampf(0.55f + 0.25f * lev + 0.45f * flare, 0.0f, 1.0f);
     backdrop(t);
-    for (int i = 0; i < 128; i++) {
-        px[i] = 10.0f + i * (SCR_W - 20) / 127.0f;
-        float y = cy - viz.wave[i] / 32768.0f * amp * 1.6f;
-        py[i] = y < 36.0f ? 36.0f : (y > 176.0f ? 176.0f : y);
+
+    /* corners of the prism, and where the beam goes in and comes out */
+    const float ax = cx, ay = cy - R, bx = cx - 0.866f * R, by = cy + 0.5f * R, ccx = cx + 0.866f * R;
+    const float ey = cy - 2.0f, tl = (ey - ay) / (by - ay);
+    const float p1x = ax + tl * (bx - ax), p1y = ey, m = 0.12f;
+    float u = (ay - p1y - m * (ax - p1x)) / (m * (ccx - ax) - (by - ay));
+    const float p2x = ax + u * (ccx - ax), p2y = ay + u * (by - ay);
+
+    if (s->glow) {                                                          /* soft halo around the glass */
+        gfx_circle(cx, cy, R + 26.0f, t->c2, 9 + (int)(flare * 20.0f));
     }
-    for (int i = 1; i < 127; i++) py[i] = (py[i - 1] + 2.0f * py[i] + py[i + 1]) * 0.25f;   /* smooth */
-    static const float wd[3] = { 12.0f, 6.0f, 3.0f };
-    static const int al[3] = { 18, 52, 256 };
-    for (int pass = 0; pass < 3; pass++) {
-        if (pass < 2 && !s->glow) continue;
-        for (int i = 1; i < 128; i++)
-            gfx_line_aa(px[i - 1], py[i - 1], px[i], py[i], wd[pass],
-                        grad(t, 0.2f + 0.55f * i / 127.0f + 0.25f * viz.level), al[pass]);
+
+    /* the white beam coming in from the left, brighter the closer it gets */
+    for (int k = 0; k < 6; k++) {
+        float f0 = k / 6.0f, f1 = (k + 1) / 6.0f, sx = f0 * p1x, sy = (ey + 18.0f) + (p1y - (ey + 18.0f)) * f0;
+        float ex = f1 * p1x, ey2 = (ey + 18.0f) + (p1y - (ey + 18.0f)) * f1, a = (0.2f + 0.8f * f1) * strength;
+        if (s->glow) {
+            gfx_line_aa(sx, sy, ex, ey2, 9.0f, white, (int)(24.0f * a));
+            gfx_line_aa(sx, sy, ex, ey2, 5.0f, white, (int)(60.0f * a));
+        }
+        gfx_line_aa(sx, sy, ex, ey2, 2.4f, white, (int)(240.0f * a));
     }
+
+    /* the glass */
+    int ga = 16 + (int)(flare * 26.0f);
+    for (int y = (int)ay; y <= (int)by; y++) {
+        float v = (y + 0.5f - ay) / (by - ay);
+        int xl = (int)(ax + v * (bx - ax)), xr = (int)(ax + v * (ccx - ax));
+        gfx_blend_rect(xl, y, xr - xl, 1, gfx_mix(white, t->c2, (int)(v * 160.0f)), ga);
+    }
+    gfx_line_aa(p1x, p1y, p2x, p2y, 2.0f, white, (int)(200.0f * strength));            /* light inside the glass */
+
+    /* the rainbow: a fan whose width, length and brightness follow the music */
+    const float mid = 0.255f, half = 0.16f + 0.17f * flare + 0.04f * viz.bass;          /* slopes (tan of the angle) */
+    const float rlo = mid - half, rhi = mid + half, inv_range = 1.0f / (rhi - rlo);
+    const float gain = clampf(0.64f + 0.28f * lev + 0.45f * flare, 0.0f, 1.2f);
+    for (int x = (int)p2x; x < SCR_W; x++) {
+        float dx = x + 0.5f - p2x;
+        if (dx < 1.0f) continue;
+        float inv = 1.0f / dx, ylo = p2y + dx * rlo, yhi = p2y + dx * rhi, ramp = dx < 14.0f ? dx * (1.0f / 14.0f) : 1.0f;
+        for (int y = (int)floorf(ylo); y <= (int)ceilf(yhi); y++) {
+            float cov = (y + 1.0f < yhi ? y + 1.0f : yhi) - (y > ylo ? (float)y : ylo);
+            if (cov <= 0.0f) continue;
+            float f = clampf(((y + 0.5f - p2y) * inv - rlo) * inv_range, 0.0f, 1.0f);
+            float b = band_at(f, nb), len = 90.0f + 170.0f * b + 60.0f * flare, fall = 1.0f - dx / len;
+            if (fall <= 0.0f) continue;
+            int a = (int)(256.0f * cov * (0.30f + 0.70f * b) * fall * ramp * gain);
+            if (a > 0) gfx_blend_px(x, y, rainbow[(int)(f * 63.0f)], a > 256 ? 256 : a);
+        }
+    }
+
+    /* on the beat: each colour shows as a crisp ray, and sparks fly out along the fan */
+    if (flare > 0.15f) {
+        for (int i = 0; i < 7; i++) {
+            float f = i / 6.0f, r = rlo + (rhi - rlo) * f, d = 70.0f + 170.0f * band_at(f, nb) + 50.0f * flare, n = 1.0f / sqrtf(1.0f + r * r);
+            gfx_line_aa(p2x, p2y, p2x + d * n, p2y + d * r * n, 1.3f, rainbow[(int)(f * 63.0f)], (int)(flare * 230.0f));
+        }
+    }
+    if (viz.beat > 0.95f && prev_beat <= 0.95f) {
+        int made = 0;
+        for (int i = 0; i < NSPARK && made < 9; i++)
+            if (!sp_on[i]) { sp_on[i] = 1; sp_d[i] = 0.0f; sp_f[i] = frand(); sp_v[i] = 2.5f + frand() * 3.5f; made++; }
+    }
+    prev_beat = viz.beat;
+    for (int i = 0; i < NSPARK; i++) {
+        if (!sp_on[i]) continue;
+        sp_d[i] += sp_v[i];
+        float r = rlo + (rhi - rlo) * sp_f[i], x = p2x + sp_d[i], y = p2y + sp_d[i] * r, life = 1.0f - sp_d[i] / 230.0f;
+        if (life <= 0.0f || x >= SCR_W) { sp_on[i] = 0; continue; }
+        uint32_t c = rainbow[(int)(sp_f[i] * 63.0f)];
+        if (s->glow) gfx_circle(x, y, 4.5f, c, (int)(40.0f * life));
+        gfx_circle(x, y, 1.7f, c, (int)(255.0f * life));
+    }
+
+    /* glass edges and the bright spot where the light leaves */
+    int ea = 170 + (int)(flare * 85.0f);
+    gfx_line_aa(ax, ay, bx, by, 1.7f, white, ea);
+    gfx_line_aa(bx, by, ccx, by, 1.7f, white, ea);
+    gfx_line_aa(ccx, by, ax, ay, 1.7f, white, ea);
+    gfx_circle(p2x, p2y, 2.5f + flare * 6.0f, white, 70 + (int)(flare * 170.0f));
 }
 
 /* ---- Cosmos: soft glowing particles flying towards you ---- */
@@ -438,7 +537,7 @@ void viz_draw(const Settings *s)
     gfx_fb = canvas;
     switch (s->anim) {
     case 0: anim_bars(t, s);    break;
-    case 1: anim_wave(t, s);    break;
+    case 1: anim_prism(t, s);   break;
     case 2: anim_cosmos(t, s);  break;
     case 3: anim_aurora(t, s);  break;
     default: anim_radial(t, s); break;
