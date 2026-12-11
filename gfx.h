@@ -36,6 +36,7 @@ void gfx_vgrad(int x, int y, int w, int h, uint32_t top, uint32_t bottom);   /* 
 void gfx_rrect(int x, int y, int w, int h, int r, uint32_t left, uint32_t right, int alpha256);
 void gfx_circle(float cx, float cy, float r, uint32_t c, int alpha256);
 void gfx_ring(float cx, float cy, float r, float thick, uint32_t c, int alpha256);
+void gfx_poly(const float *xy, int n, uint32_t c, int alpha256);   /* convex polygon, xy = x0,y0,x1,y1... */
 void gfx_line_aa(float x0, float y0, float x1, float y1, float width, uint32_t c, int alpha256);
 void gfx_play_icon(int x, int y, int h, uint32_t c);      /* right-pointing triangle, h tall */
 

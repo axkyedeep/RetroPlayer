@@ -198,19 +198,80 @@ void gfx_circle(float cx, float cy, float r, uint32_t c, int alpha)
 void gfx_ring(float cx, float cy, float r, float thick, uint32_t c, int alpha)
 {
     float ro = r + thick * 0.5f, ri = r - thick * 0.5f;
-    int x0 = (int)floorf(cx - ro - 1.0f), x1 = (int)ceilf(cx + ro + 1.0f);
-    int y0 = (int)floorf(cy - ro - 1.0f), y1 = (int)ceilf(cy + ro + 1.0f);
+    if (ri < 0.0f) ri = 0.0f;
+    float ro_hi = ro + 0.5f, ro_lo = ro > 0.5f ? ro - 0.5f : 0.0f, ri_hi = ri + 0.5f, ri_lo = ri > 0.5f ? ri - 0.5f : 0.0f;
+    float ro_hi2 = ro_hi * ro_hi, ro_lo2 = ro_lo * ro_lo, ri_hi2 = ri_hi * ri_hi, ri_lo2 = ri_lo * ri_lo;
+    int y0 = (int)floorf(cy - ro_hi), y1 = (int)ceilf(cy + ro_hi);
     if (alpha > 256) alpha = 256;
     for (int y = y0; y <= y1; y++) {
         if ((unsigned)y >= SCR_H) continue;
-        for (int x = x0; x <= x1; x++) {
+        float dy = y + 0.5f - cy, dy2 = dy * dy;
+        if (dy2 >= ro_hi2) continue;
+        int xs = (int)floorf(cx - sqrtf(ro_hi2 - dy2)), xe = (int)ceilf(cx + sqrtf(ro_hi2 - dy2));
+        float hole = ri_lo2 - dy2;                                   /* pixels surely inside the hole */
+        int hs = 1, he = 0;
+        if (hole > 0.0f) { float hw = sqrtf(hole); hs = (int)ceilf(cx - hw); he = (int)floorf(cx + hw); }
+        uint32_t *row = gfx_fb + y * BUF_STRIDE;
+        for (int x = xs; x < xe; x++) {
+            if (x >= hs && x < he) { x = he - 1; continue; }
             if ((unsigned)x >= SCR_W) continue;
-            float dx = x + 0.5f - cx, dy = y + 0.5f - cy, d = sqrtf(dx * dx + dy * dy);
-            float cov = d - ri + 0.5f, c2 = ro - d + 0.5f;
+            float dx = x + 0.5f - cx, d2 = dx * dx + dy2;
+            if (d2 >= ri_hi2 && d2 <= ro_lo2) { blend(&row[x], c, alpha); continue; }       /* fully inside the band */
+            float d = sqrtf(d2), cov = d - ri + 0.5f, c2 = ro - d + 0.5f;
             if (c2 < cov) cov = c2;
             if (cov <= 0.0f) continue;
             int a = cov >= 1.0f ? alpha : (int)(cov * alpha);
-            if (a > 0) blend(&gfx_fb[y * BUF_STRIDE + x], c, a);
+            if (a > 0) blend(&row[x], c, a);
+        }
+    }
+}
+
+/* filled convex polygon, anti-aliased (4 sub-scanlines per pixel row); xy = x0,y0,x1,y1,... */
+void gfx_poly(const float *xy, int n, uint32_t c, int alpha)
+{
+    static int cov[SCR_W + 2];
+    if (n < 3 || alpha <= 0) return;
+    if (alpha > 256) alpha = 256;
+    float ymin = xy[1], ymax = xy[1], xmin = xy[0], xmax = xy[0];
+    for (int i = 1; i < n; i++) {
+        float px = xy[2 * i], py = xy[2 * i + 1];
+        if (px < xmin) xmin = px;
+        if (px > xmax) xmax = px;
+        if (py < ymin) ymin = py;
+        if (py > ymax) ymax = py;
+    }
+    int y0 = (int)floorf(ymin), y1 = (int)ceilf(ymax), xa = (int)floorf(xmin), xb = (int)ceilf(xmax);
+    if (y0 < 0) y0 = 0;
+    if (y1 > SCR_H - 1) y1 = SCR_H - 1;
+    if (xa < 0) xa = 0;
+    if (xb > SCR_W - 1) xb = SCR_W - 1;
+    if (xa > xb) return;
+    for (int y = y0; y <= y1; y++) {
+        memset(&cov[xa], 0, (size_t)(xb - xa + 1) * sizeof cov[0]);
+        for (int sub = 0; sub < 4; sub++) {
+            float sy = y + (sub + 0.5f) * 0.25f, xl = 1e9f, xr = -1e9f;
+            for (int i = 0; i < n; i++) {
+                int j = i + 1 < n ? i + 1 : 0;
+                float x0 = xy[2 * i], y0e = xy[2 * i + 1], x1 = xy[2 * j], y1e = xy[2 * j + 1];
+                if ((y0e <= sy && sy < y1e) || (y1e <= sy && sy < y0e)) {
+                    float x = x0 + (sy - y0e) * (x1 - x0) / (y1e - y0e);
+                    if (x < xl) xl = x;
+                    if (x > xr) xr = x;
+                }
+            }
+            if (xr <= xl) continue;
+            int i0 = (int)floorf(xl), i1 = (int)floorf(xr);
+            if (i0 < xa) i0 = xa;
+            if (i1 > xb) i1 = xb;
+            for (int ix = i0; ix <= i1; ix++) {
+                float l = xl > ix ? xl : (float)ix, r = xr < ix + 1 ? xr : (float)(ix + 1);
+                if (r > l) cov[ix] += (int)((r - l) * 64.0f);
+            }
+        }
+        uint32_t *row = gfx_fb + y * BUF_STRIDE;
+        for (int ix = xa; ix <= xb; ix++) {
+            int a = alpha * cov[ix] >> 8;
+            if (a > 0) blend(&row[ix], c, a > 256 ? 256 : a);
         }
     }
 }

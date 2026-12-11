@@ -50,7 +50,7 @@ In the library: Up/Down move, Left/Right page, **Triangle** jumps to the song th
 
 Select opens the settings; changes show live behind the menu and are saved to `settings.cfg` next to the EBOOT.
 
-- **Animation:** Bars, Prism (a beam of light through a glass prism; the rainbow spreads wider and throws sparks on every beat), Cosmos, Aurora, Radial
+- **Animation:** Bars, Prism (a beam of light through a glass prism; the rainbow spreads wider and throws sparks on every beat), Drift (a sports car sliding down a night road with tyre smoke; the music sets the speed and the smoke, and the beat makes the car pop flames and flash its lights), Aurora, Radial
 - **Sound:** Normal, Bass Boost, Bass Max, Hip Hop, Dance, Rock, Pop, Jazz, Classical, Vocal, Treble. This is a 5-band equaliser; the active preset is shown at the bottom of the player screen (a coloured tag such as `Jazz`). Presets lower the overall level a little to avoid distortion, so raise the PSP volume if needed. Press **Down** on the player screen to cycle presets without opening the menu
 - **Colour theme:** Midnight, Ocean, Sunset, Emerald, Graphite
 - **Cover art:** Off, Colour (the real picture) or Themed (the picture recoloured in the theme's colours). The cover sits in a rounded tile that glows on the beat; songs without a usable cover show a gradient tile with a music note

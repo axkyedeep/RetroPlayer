@@ -122,48 +122,45 @@ void ui_draw_player(const UiInfo *u, const Settings *s)
             gfx_text(bx - 6 - gfx_text_w(buf, FONT_S), 8, buf, t->text, FONT_S);
         }
 
-        /* bottom card */
-        const int cx = 8, cy = 184, cw = 464, ch = 82, ix = 24, iw = 432;
-        gfx_rrect(cx, cy, cw, ch, 16, t->bg, t->bg, 224);
-        snprintf(buf, sizeof buf, "%d / %d", u->track_no, u->track_cnt);
-        int cw2 = gfx_text_w(buf, FONT_S);
-        gfx_text(ix + iw - cw2, cy + 14, buf, t->dim, FONT_S);
-        scroll_line(ix, cy + 6, u->title ? u->title : "", t->text, FONT_L, iw - cw2 - 16, u->frame);
-        scroll_line(ix, cy + 30, u->artist ? u->artist : "", t->dim, FONT_M, iw, u->frame);
+        /* bottom card: title, artist, and one line with the progress bar */
+        const int cx = 12, cy = 194, cw = 456, ch = 70, ix = 28, iw = 424;
+        gfx_rrect(cx, cy, cw, ch, 14, t->bg, t->bg, 224);
 
-        /* progress */
-        const int by = cy + 56;
-        gfx_rrect(ix, by, iw, 4, 2, t->text, t->text, 40);
-        int fw;
-        if (u->total_ms > 0) {
-            fw = (int)((long long)u->pos_ms * iw / u->total_ms);
-            if (fw > iw) fw = iw;
-        } else {
-            fw = (u->pos_ms / 1000) % iw / 8;                     /* unknown length: a little crawl */
-        }
-        if (fw < 4) fw = 4;
-        gfx_rrect(ix, by, fw, 4, 2, t->c1, gfx_mix(t->c1, t->c3, fw * 256 / iw + 30), 256);
-        float kx = (float)(ix + fw);
-        if (kx < ix + 5) kx = ix + 5;
-        gfx_circle(kx, by + 2.0f, 9.0f, t->c2, 46);
-        gfx_circle(kx, by + 2.0f, 5.0f, t->text, 256);
+        const int icx = ix + iw - 9;                                   /* play / pause mark at the right of the title */
+        if (u->paused) { gfx_rrect(icx, cy + 12, 3, 10, 1, t->c3, t->c3, 256); gfx_rrect(icx + 6, cy + 12, 3, 10, 1, t->c3, t->c3, 256); }
+        else gfx_play_icon(icx, cy + 12, 10, t->c3);
+        scroll_line(ix, cy + 9, u->title ? u->title : "", t->text, FONT_M, iw - 26, u->frame);
 
-        /* times and state */
-        const int ry = cy + 66;
+        /* only what is switched on: shuffle, repeat, sound preset */
+        buf[0] = 0;
+        if (s->shuffle) strcat(buf, "Shuffle");
+        if (s->repeat) { if (buf[0]) strcat(buf, ", "); strcat(buf, s->repeat == 2 ? "Repeat one" : "Repeat"); }
+        if (s->eq > 0 && s->eq < EQ_PRESETS) { if (buf[0]) strcat(buf, ", "); strcat(buf, eq_names[s->eq]); }
+        int mw = buf[0] ? gfx_text_w(buf, FONT_S) : 0;
+        if (mw) gfx_text(ix + iw - mw, cy + 29, buf, t->dim, FONT_S);
+        scroll_line(ix, cy + 28, u->artist ? u->artist : "", t->dim, FONT_S, iw - mw - (mw ? 16 : 0), u->frame);
+
+        /* time, progress bar, time left */
+        const int ry = cy + 46, bx0 = ix + 38, bw = iw - 38 - 50, by = ry + 5;
         fmt_time(a, u->pos_ms);
         gfx_text(ix, ry, a, t->text, FONT_S);
         if (u->total_ms > 0) { fmt_time(b, u->total_ms); snprintf(buf, sizeof buf, "~%s", b); }
         else snprintf(buf, sizeof buf, "--:--");
         gfx_text(ix + iw - gfx_text_w(buf, FONT_S), ry, buf, t->dim, FONT_S);
-
-        int x2 = ix + 66;
-        if (u->paused) { gfx_rrect(x2, ry + 2, 3, 10, 1, t->c3, t->c3, 256); gfx_rrect(x2 + 6, ry + 2, 3, 10, 1, t->c3, t->c3, 256); }
-        else gfx_play_icon(x2, ry + 2, 10, t->c3);
-        gfx_text(x2 + 16, ry, u->paused ? "Paused" : "Playing", t->text, FONT_S);
-        x2 += 16 + gfx_text_w("Playing", FONT_S) + 14;
-        if (s->shuffle) x2 = pill(t, x2, ry - 1, "Shuffle", t->text, t->c1, t->c2, 90) + 6;
-        if (s->repeat) x2 = pill(t, x2, ry - 1, s->repeat == 2 ? "Repeat one" : "Repeat", t->text, t->c1, t->c2, 90) + 6;
-        if (s->eq > 0 && s->eq < EQ_PRESETS) pill(t, x2, ry - 1, eq_names[s->eq], t->bg, t->c2, t->c3, 256);
+        gfx_rrect(bx0, by, bw, 3, 1, t->text, t->text, 40);
+        int fw;
+        if (u->total_ms > 0) {
+            fw = (int)((long long)u->pos_ms * bw / u->total_ms);
+            if (fw > bw) fw = bw;
+        } else {
+            fw = (u->pos_ms / 1000) % bw / 8;                          /* unknown length: a little crawl */
+        }
+        if (fw < 3) fw = 3;
+        gfx_rrect(bx0, by, fw, 3, 1, t->c1, gfx_mix(t->c1, t->c3, fw * 256 / bw + 30), 256);
+        float kx = (float)(bx0 + fw);
+        if (kx < bx0 + 4) kx = bx0 + 4;
+        gfx_circle(kx, by + 1.5f, 7.0f, t->c2, 46);
+        gfx_circle(kx, by + 1.5f, 4.0f, t->text, 256);
 
         if (u->show_help && !u->toast) {
             static const char *const h[3] = {

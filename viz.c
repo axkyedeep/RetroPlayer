@@ -15,7 +15,7 @@ const Theme viz_themes[NUM_THEMES] = {
     { "Graphite", RGB(12,12,14),   RGB(110,118,130),  RGB(170,178,190),  RGB(255,255,255),  RGB(245,245,247),  RGB(125,128,138) },
 };
 
-const char *viz_anim_names[NUM_ANIMS] = { "Bars", "Prism", "Cosmos", "Aurora", "Radial" };
+const char *viz_anim_names[NUM_ANIMS] = { "Bars", "Prism", "Drift", "Aurora", "Radial" };
 
 VizState viz;
 
@@ -180,6 +180,7 @@ void viz_analyze(const int16_t *mono, const Settings *s)
 
 static uint32_t canvas[BUF_STRIDE * SCR_H];   /* the animation is drawn here, then copied to the screen */
 static float tm;                               /* animation clock */
+static unsigned frames;                        /* counts drawn frames (lets an animation notice it was away) */
 
 static uint32_t grad(const Theme *t, float x)
 {
@@ -362,44 +363,217 @@ static void anim_prism(const Theme *t, const Settings *s)
     gfx_circle(p2x, p2y, 2.5f + flare * 6.0f, white, 70 + (int)(flare * 170.0f));
 }
 
-/* ---- Cosmos: soft glowing particles flying towards you ---- */
+/* ---- Drift: a sports car sliding down a night road (side view), tyres smoking, lights pulsing with the music ---- */
 
-#define NSTARS 150
-static float sx[NSTARS], sy[NSTARS], sz[NSTARS];
-static int stars_ready;
+#define NSMOKE 64
+#define NMARK 48
+#define NBLD 14
+static float sm_x[NSMOKE], sm_y[NSMOKE], sm_vx[NSMOKE], sm_vy[NSMOKE], sm_r[NSMOKE], sm_g[NSMOKE];
+static int sm_age[NSMOKE], sm_life[NSMOKE];
+static unsigned char sm_on[NSMOKE];
+static float mk_y[NMARK], mk_w[NMARK], mk_a[NMARK];   /* where the rear tyre touched the road: height, distance travelled, how dark */
+static int mk_n, mk_head;
+static float bd_x[NBLD], bd_w[NBLD], bd_h[NBLD];      /* skyline behind the road */
+static unsigned char bd_b[NBLD];
 
-static void star_respawn(int i, int far_only)
+static void smoke_emit(float x, float y, float vx, float vy, int big)
 {
-    sx[i] = frand() * 2.0f - 1.0f;
-    sy[i] = frand() * 2.0f - 1.0f;
-    sz[i] = far_only ? 1.0f : 0.05f + frand() * 0.95f;
+    for (int i = 0; i < NSMOKE; i++) {
+        if (sm_on[i]) continue;
+        sm_on[i] = 1;
+        sm_x[i] = x + (frand() - 0.5f) * 3.0f;  sm_y[i] = y + (frand() - 0.5f) * 3.0f;
+        sm_vx[i] = vx + (frand() - 0.5f) * 0.8f; sm_vy[i] = vy + (frand() - 0.5f) * 0.5f;
+        sm_r[i] = 4.5f + frand() * 2.0f + (big ? 3.0f : 0.0f);
+        sm_g[i] = 0.42f + frand() * 0.26f;
+        sm_age[i] = 0;
+        sm_life[i] = 22 + (int)(frand() * 9.0f) + (big ? 6 : 0);
+        return;
+    }
 }
 
-static void anim_cosmos(const Theme *t, const Settings *s)
+static void bld_new(int i, float x)
 {
-    float spd = s->speed * 0.22f;
-    if (!stars_ready) { for (int i = 0; i < NSTARS; i++) star_respawn(i, 0); stars_ready = 1; }
-    backdrop(t);
-    if (s->glow) {                                                /* a soft pulse in the middle */
-        int a = 6 + (int)(viz.beat * 12.0f + viz.bass * 5.0f);
-        gfx_circle(240, 106, 96.0f + viz.beat * 18.0f, t->c1, a);
-        gfx_circle(240, 106, 48.0f + viz.beat * 10.0f, t->c1, a);
+    bd_x[i] = x; bd_w[i] = 16.0f + frand() * 20.0f; bd_h[i] = 18.0f + frand() * 48.0f;
+    bd_b[i] = (unsigned char)(frand() * 31.0f);
+}
+
+/* the car is drawn in its own measures (x forward, y up, wheels touching y = 0) and placed on the screen with this */
+typedef struct { float x, y, k, c, s; } CarXf;
+
+static void car_pt(const CarXf *m, float lx, float ly, float *X, float *Y)
+{
+    *X = m->x + m->k * (lx * m->c + ly * m->s);
+    *Y = m->y + m->k * (lx * m->s - ly * m->c);
+}
+
+static void car_part(const CarXf *m, const float *p, int n, uint32_t col, int a)
+{
+    float xy[32];
+    if (n > 16) n = 16;
+    for (int i = 0; i < n; i++) car_pt(m, p[2 * i], p[2 * i + 1], &xy[2 * i], &xy[2 * i + 1]);
+    gfx_poly(xy, n, col, a);
+}
+
+static void anim_drift(const Theme *t, const Settings *s)
+{
+    static float flare, prev_beat, wx, spin;
+    static unsigned seen;
+    static int last_cover = -1;
+    const float carx = s->cover ? 360.0f : 300.0f, K = 1.35f, RY = 146.0f;      /* RY: where the road starts */
+    const int nb = s->bars32 ? 32 : 16;
+    const uint32_t black = RGB(0, 0, 0), white = RGB(255, 255, 255), warm = RGB(255, 244, 214), red = RGB(255, 48, 60);
+
+    if (frames - seen > 1 || last_cover != s->cover) {                       /* just switched here: start clean */
+        mk_n = 0; memset(sm_on, 0, sizeof sm_on); prev_beat = 1.0f;
+        for (int i = 0; i < NBLD; i++) bld_new(i, i * (SCR_W + 40.0f) / NBLD + frand() * 10.0f);
     }
-    float v = (0.004f + 0.030f * viz.level + 0.045f * viz.beat) * spd;
-    for (int i = 0; i < NSTARS; i++) {
-        float oz = sz[i];
-        sz[i] -= v * (0.4f + oz);
-        if (sz[i] < 0.03f) { star_respawn(i, 1); continue; }
-        float ox = 240.0f + sx[i] / oz * 150.0f,    oy = 106.0f + sy[i] / oz * 150.0f;
-        float nx = 240.0f + sx[i] / sz[i] * 150.0f, ny = 106.0f + sy[i] / sz[i] * 150.0f;
-        if (nx < 0 || nx >= SCR_W || ny < 0 || ny >= SCR_H) { star_respawn(i, 1); continue; }
-        uint32_t c = grad(t, 1.0f - sz[i]);
-        if (oz > 0.995f) { gfx_blend_px((int)nx, (int)ny, c, 140); continue; }   /* just spawned: no streak */
-        if (sz[i] > 0.45f) { gfx_blend_px((int)nx, (int)ny, c, 120 + (int)((1.0f - sz[i]) * 300.0f)); continue; }
-        gfx_line_aa(ox, oy, nx, ny, 1.0f, c, 110);
-        float r = 1.0f + (0.45f - sz[i]) * 4.0f;
-        if (s->glow) gfx_circle(nx, ny, r * 2.4f, c, 22);
-        gfx_circle(nx, ny, r, sz[i] < 0.2f ? t->text : c, 255);
+    seen = frames; last_cover = s->cover;
+
+    if (viz.beat > flare) flare = viz.beat; else flare *= 0.90f;
+    float lev = viz.level, bass = viz.bass;
+    float sp = 0.4f + 0.12f * s->speed;                                       /* the Speed setting: 1 slow .. 9 fast */
+    float sv = (2.2f + 3.0f * lev + 2.4f * flare) * sp;                       /* how fast the road runs past, px per frame */
+    wx += sv;
+    spin += fminf(0.5f, (0.18f + 0.20f * lev + 0.12f * flare) * sp);
+    float sway = sinf(tm * 0.045f);                                           /* the car slides a little across the lane */
+    float gy = 165.0f + 4.0f * sway;
+    float phi = -(0.020f + 0.045f * flare);                                   /* nose lifts on the beat */
+    CarXf m = { carx, gy - flare * 1.6f, K, cosf(phi), sinf(phi) };
+
+    mk_head = (mk_head + 1) % NMARK;
+    mk_y[mk_head] = gy; mk_w[mk_head] = wx; mk_a[mk_head] = 0.25f + 0.75f * clampf(lev * 1.6f + flare, 0.0f, 1.0f);
+    if (mk_n < NMARK) mk_n++;
+
+    float rwx, rwy;
+    car_pt(&m, -32.0f, 6.8f, &rwx, &rwy);                                     /* rear wheel */
+
+    /* --- smoke: puffs from the rear tyre, left behind as the road runs past --- */
+    if (lev > 0.06f) {
+        smoke_emit(rwx - 4.0f, gy - 3.0f, -1.2f, -0.80f, 0);
+        if (flare > 0.5f) smoke_emit(rwx - 2.0f, gy - 3.0f, -1.8f, -1.0f, 0);
+    }
+    if (viz.beat > 0.95f && prev_beat <= 0.95f)
+        for (int k = 0; k < 3; k++) smoke_emit(rwx - 4.0f, gy - 3.0f, -2.0f, -0.8f, 1);
+    prev_beat = viz.beat;
+    for (int i = 0; i < NSMOKE; i++) {
+        if (!sm_on[i]) continue;
+        sm_x[i] += -sv + sm_vx[i]; sm_vx[i] *= 0.93f;
+        sm_y[i] += sm_vy[i];       sm_vy[i] *= 0.975f;
+        if (++sm_age[i] >= sm_life[i]) sm_on[i] = 0;
+    }
+    for (int i = 0; i < NBLD; i++) {
+        bd_x[i] -= sv * 0.22f;
+        if (bd_x[i] + bd_w[i] < 0.0f) bld_new(i, SCR_W + frand() * 30.0f);
+    }
+
+    backdrop(t);
+
+    /* --- sky and skyline --- */
+    if (s->glow) {
+        float sr = 40.0f + bass * 6.0f;
+        gfx_circle(carx - 24.0f, 96.0f, sr, t->c3, 8 + (int)(flare * 14.0f));
+        gfx_circle(carx - 24.0f, 96.0f, sr * 0.68f, t->c3, 10 + (int)(flare * 16.0f));
+        gfx_circle(carx - 24.0f, 96.0f, sr * 0.36f, t->c2, 14 + (int)(flare * 20.0f));
+    }
+    uint32_t bcol = gfx_mix(t->bg, t->c1, 46), bedge = gfx_mix(bcol, t->c2, 90);
+    for (int i = 0; i < NBLD; i++) {
+        float h = bd_h[i] * (0.65f + 0.55f * viz.bands[bd_b[i]]);              /* the buildings dance with the music */
+        int x = (int)bd_x[i], y = (int)(RY - h);
+        gfx_rect(x, y, (int)bd_w[i], (int)(RY - y), bcol);
+        gfx_rect(x, y, (int)bd_w[i], 1, bedge);
+    }
+
+    /* --- road: neon edge that follows the spectrum, lane marks running past, tyre marks --- */
+    uint32_t asph = gfx_mix(t->bg, t->text, 26);
+    gfx_rect(0, (int)RY, SCR_W, 46, asph);
+    gfx_rect(0, 190, SCR_W, 2, gfx_mix(asph, t->text, 60));
+    for (int i = 0; i < nb; i++) {
+        float v = viz.bands[i * 32 / nb], x0 = i * (float)SCR_W / nb + 2.0f, x1 = (i + 1) * (float)SCR_W / nb - 2.0f;
+        gfx_line_aa(x0, RY + 0.5f, x1, RY + 0.5f, 2.4f + 2.2f * v, grad(t, 0.2f + 0.8f * v), 60 + (int)(v * 195.0f));
+    }
+    float ofs = fmodf(wx, 46.0f);
+    for (float x = -ofs; x < SCR_W; x += 46.0f) gfx_blend_rect((int)x, 154, 22, 2, t->text, 70);
+    for (int j = 0; j + 1 < mk_n; j++) {
+        int a = (mk_head - j + NMARK) % NMARK, b = (a - 1 + NMARK) % NMARK;
+        float xa = rwx - (wx - mk_w[a]), xb = rwx - (wx - mk_w[b]);
+        gfx_line_aa(xa, mk_y[a] + 1.0f, xb, mk_y[b] + 1.0f, 2.2f, black, (int)(150.0f * mk_a[a] * (1.0f - (float)j / NMARK)));
+    }
+
+    /* --- smoke --- */
+    uint32_t smoke = gfx_mix(gfx_mix(t->text, t->bg, 70), t->c2, 28);
+    for (int i = 0; i < NSMOKE; i++) {
+        if (!sm_on[i]) continue;
+        float u = (float)sm_age[i] / sm_life[i], r = sm_r[i] + sm_age[i] * sm_g[i], fade = (1.0f - u) * (1.0f - u);
+        float ramp = sm_age[i] < 3 ? sm_age[i] / 3.0f : 1.0f;
+        int a = (int)(112.0f * fade * ramp);
+        gfx_circle(sm_x[i], sm_y[i], r, smoke, a / 2);                        /* soft edge ... */
+        gfx_circle(sm_x[i], sm_y[i], r * 0.62f, smoke, a);                    /* ... denser middle */
+    }
+
+    /* --- the car --- */
+    static const float body[]  = { -49,4, 49,4, 50,8, 46,12.5f, 28,16.5f, -30,17.5f, -48,15, -50,8 };
+    static const float sill[]  = { -47,4, 47,4, 48,6.4f, -48,6.4f };
+    static const float stripe[] = { -46,9.2f, 45,9.2f, 45,10.8f, -46,10.8f };
+    static const float cabin[] = { -31,16.8f, -21,24, -3,24.8f, 14,16 };
+    static const float glr[]   = { -27.5f,17.6f, -21,23.2f, -12.5f,23.8f, -12.5f,17.6f };
+    static const float glf[]   = { -9.5f,17.6f, -9.5f,23.8f, -3.5f,24.0f, 10,17.6f };
+    static const float door[]  = { -10.9f,6.5f, -10.1f,6.5f, -10.1f,17.5f, -10.9f,17.5f };
+    static const float wing[]  = { -53,19.2f, -39,19.2f, -39,20.8f, -53,20.8f };
+    static const float strut1[] = { -48.5f,15.2f, -46.5f,15.2f, -46.5f,19.4f, -48.5f,19.4f };
+    static const float strut2[] = { -43,16.5f, -41,16.5f, -41,19.4f, -43,19.4f };
+    static const float mirr[]  = { 8,19.5f, 12,19.5f, 12,21.8f, 9,21.8f };
+    static const float lamp[]  = { 46.5f,9.2f, 50,8.2f, 50.2f,11.2f, 47,12.3f };
+    static const float tail[]  = { -50.1f,8.6f, -48.7f,8.6f, -47.9f,14.4f, -49.3f,14.4f };
+    uint32_t paint = gfx_mix(t->c2, black, 40);
+
+    gfx_rrect((int)(carx - 52.0f * K), (int)(gy - 2.0f), (int)(104.0f * K), 5, 2, black, black, 100);       /* shadow on the road */
+    if (s->glow) gfx_rrect((int)(carx - 46.0f * K), (int)(gy - 3.0f), (int)(92.0f * K), 5, 2, t->c2, t->c3, 30 + (int)(flare * 70.0f));   /* neon underglow */
+
+    int beam = 24 + (int)(flare * 36.0f);                                     /* headlights, brighter on the beat */
+    for (int k = 0; k < 3; k++) {                                             /* three layers fade the light out with distance */
+        float len = 30.0f + 22.0f * k;
+        float cone[] = { 48.5f,12, 48.5f + len,14, 48.5f + len,0, 48.5f,8 };
+        car_part(&m, cone, 4, warm, beam / 3);
+    }
+    if (flare > 0.3f) {                                                       /* exhaust flames pop on the beat */
+        float len = 6.0f + 16.0f * flare;
+        float f1[] = { -50,4.8f, -50 - len,6.2f, -50,7.6f }, f2[] = { -50,5.5f, -50 - len * 0.6f,6.2f, -50,6.9f };
+        car_part(&m, f1, 3, RGB(255, 140, 40), 200);
+        car_part(&m, f2, 3, RGB(255, 226, 120), 230);
+    }
+    car_part(&m, body, 8, paint, 255);
+    car_part(&m, sill, 4, black, 110);
+    car_part(&m, stripe, 4, white, 190);
+    car_part(&m, cabin, 4, paint, 255);
+    car_part(&m, glr, 4, RGB(14, 18, 32), 240);
+    car_part(&m, glf, 4, RGB(14, 18, 32), 240);
+    car_part(&m, door, 4, black, 90);
+    car_part(&m, strut1, 4, gfx_mix(paint, black, 110), 255);
+    car_part(&m, strut2, 4, gfx_mix(paint, black, 110), 255);
+    car_part(&m, wing, 4, paint, 255);
+    car_part(&m, mirr, 4, paint, 255);
+    car_part(&m, lamp, 4, warm, 255);
+    car_part(&m, tail, 4, red, 255);
+
+    uint32_t rim = gfx_mix(t->text, t->bg, 40);
+    for (int w = 0; w < 2; w++) {                                             /* front and rear wheel */
+        float wxp, wyp, a0 = spin * (w ? 0.75f : 1.0f);
+        car_pt(&m, w ? 31.0f : -32.0f, 6.8f, &wxp, &wyp);
+        gfx_circle(wxp, wyp, 7.4f * K, RGB(8, 8, 12), 256);                   /* wheel arch */
+        gfx_circle(wxp, wyp, 6.8f * K, RGB(24, 24, 30), 256);                 /* tyre */
+        gfx_circle(wxp, wyp, 4.4f * K, rim, 256);                             /* rim */
+        gfx_circle(wxp, wyp, 2.3f * K, RGB(40, 42, 52), 256);
+        for (int i = 0; i < 5; i++) {                                         /* spokes */
+            float an = a0 + i * 1.2566371f;
+            gfx_line_aa(wxp, wyp, wxp + cosf(an) * 4.2f * K, wyp + sinf(an) * 4.2f * K, 1.2f, RGB(36, 38, 48), 230);
+        }
+    }
+    if (s->glow) {                                                            /* lights bloom on the beat */
+        float bx, by;
+        car_pt(&m, -51.0f, 11.5f, &bx, &by);
+        gfx_circle(bx, by, 6.0f * K, red, 40 + (int)(flare * 110.0f));
+        car_pt(&m, 51.0f, 10.0f, &bx, &by);
+        gfx_circle(bx, by, 5.0f * K, warm, 30 + (int)(flare * 90.0f));
     }
 }
 
@@ -534,11 +708,12 @@ void viz_draw(const Settings *s)
     uint32_t *real = gfx_fb;
 
     tm += s->speed * 0.2f * (0.6f + viz.level * 1.6f);
+    frames++;
     gfx_fb = canvas;
     switch (s->anim) {
     case 0: anim_bars(t, s);    break;
     case 1: anim_prism(t, s);   break;
-    case 2: anim_cosmos(t, s);  break;
+    case 2: anim_drift(t, s);   break;
     case 3: anim_aurora(t, s);  break;
     default: anim_radial(t, s); break;
     }
